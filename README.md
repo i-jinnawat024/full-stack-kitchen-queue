@@ -1,0 +1,125 @@
+# line-food-order
+
+ระบบสั่งอาหารล่วงหน้าผ่าน LINE สำหรับร้านเดียว ลูกค้าเปิดหน้าเมนูจาก LINE (LIFF) กดสั่ง แล้วออเดอร์ไปขึ้นจอครัวทันที พออาหารเสร็จ ลูกค้าได้ข้อความแจ้งใน LINE
+
+เป้าหมายคือแก้ปัญหา **ออเดอร์ตกหล่นใน OpenChat ช่วงเร่งรีบ** และใช้เป็นโปรเจคฝึก system design, Go (goroutine) และ AI engineering
+
+> Phase 0: จ่ายเงินตอนรับของ ยังไม่มีระบบโอนเงิน (มาใน Phase 2)
+
+## โครงสร้าง
+
+```
+ลูกค้า (LINE app) ──► LIFF: web/ (React)  ──┐
+                                            ├─► backend/ (Go) ──► Postgres
+ร้าน (แท็บเล็ต)  ──► /shop: web/ (React)  ──┘        │
+                         ▲  SSE (realtime)            ├─► hub ──► ทุกจอครัว
+                         └────────────────────────────┤
+LINE platform ──► POST /webhook/line ──► คิว ──► webhook workers ──► reply
+                                              notifications (outbox) ──► notifier workers ──► LINE push
+```
+
+| โฟลเดอร์ | หน้าที่ |
+|---|---|
+| `backend/cmd/server` | จุดเริ่มโปรแกรม: ต่อทุกชิ้นเข้าด้วยกัน, graceful shutdown |
+| `backend/internal/order` | กฎของโดเมน: สถานะ, state machine, ตรวจตะกร้า (ไม่มี DB/HTTP) |
+| `backend/internal/store` | SQL ทั้งหมด (pgx) + migrations |
+| `backend/internal/service` | ลำดับงานหลัง commit: แจ้งจอครัว, ปลุก notifier |
+| `backend/internal/realtime` | hub กระจาย event ไปทุกจอครัว |
+| `backend/internal/worker` | goroutine เบื้องหลัง: ส่ง LINE push, ประมวลผล webhook, ทำออเดอร์ค้างให้หมดอายุ |
+| `backend/internal/httpapi` | routing, auth, JSON, SSE |
+| `backend/internal/line` | LINE API: ตรวจ signature, ตรวจ ID token, reply/push |
+| `web/` | หน้าลูกค้า `/` และจอครัว `/shop` (Vite + React + TS) |
+
+## เริ่มรันบนเครื่อง (ยังไม่ต้องมีบัญชี LINE)
+
+ต้องมี Go 1.25+, Docker (+ `docker-compose`), Node 22+ (`.nvmrc` ใช้ 26)
+
+```bash
+make setup          # สร้าง .env, เปิด Postgres, migrate, ใส่เมนูตัวอย่าง, npm install
+```
+
+เปิด 2 terminal:
+
+```bash
+make backend        # Go API ที่ :8080
+```
+
+```bash
+make web            # หน้าเว็บที่ http://localhost:5173
+```
+
+- หน้าลูกค้า: http://localhost:5173 (โหมด dev จะเป็น `dev-user` ถ้าจะลองเป็นลูกค้าอีกคนให้ใช้ `?devUser=somchai`)
+- จอครัว: http://localhost:5173/shop (PIN `1234` ตาม `.env`)
+
+โหมด dev (`DEV_AUTH=true`) ไม่ต้องล็อกอิน LINE และข้อความ LINE จะแค่พิมพ์ลง log ของ backend ไม่ได้ส่งจริง
+
+## Test
+
+```bash
+make test               # unit tests + race detector
+make test-integration   # รวม test ที่ยิง Postgres จริง
+```
+
+test ที่ควรอ่านก่อนอยู่ใน `backend/internal/store/store_integration_test.go`:
+
+- **TestDailyLimitHoldsUnderConcurrency**: ลูกค้า 50 คนแย่งต้มยำ 10 ที่พร้อมกัน ต้องได้ 10 ที่พอดี
+- **TestIdempotentCreateUnderConcurrency**: กดสั่งซ้ำ 20 ครั้งพร้อมกัน ต้องได้ออเดอร์เดียว
+
+## ต่อ LINE จริง
+
+1. สร้าง **LINE Official Account** และเปิด **Messaging API** แล้วนำ *Channel secret* และ *Channel access token* ใส่ `LINE_CHANNEL_SECRET` และ `LINE_CHANNEL_ACCESS_TOKEN`
+2. สร้าง **LINE Login channel** (provider เดียวกัน) แล้วนำ *Channel ID* ใส่ `LINE_LOGIN_CHANNEL_ID`
+3. ใน LINE Login channel ให้เพิ่ม **LIFF app**: Size `Full`, Scope ติ๊ก `openid` และ `profile`, Endpoint URL เป็น URL HTTPS ของหน้าเว็บ
+4. นำ LIFF ID ใส่ทั้ง `LIFF_ID` (.env) และ `VITE_LIFF_ID` (web/.env.local)
+5. ช่วงพัฒนาให้เปิด tunnel HTTPS เข้า Vite เช่น `cloudflared tunnel --url http://localhost:5173` แล้ว
+   - ตั้ง LIFF Endpoint URL เป็น `https://<tunnel>/`
+   - ตั้ง Webhook URL ของ Messaging API เป็น `https://<tunnel>/webhook/line` และเปิด *Use webhook*
+6. ตั้ง `DEV_AUTH=false` แล้วรีสตาร์ต backend
+7. ใส่ลิงก์ `https://liff.line.me/<LIFF_ID>` ใน Rich menu ของ OA (ใครพิมพ์ทักมา bot จะตอบลิงก์นี้ให้อยู่แล้ว)
+
+> **โควตาข้อความ**: reply (ตอบกลับภายใน reply token) ไม่นับโควตา แต่ push นับ ระบบจึง push เฉพาะตอน "อาหารพร้อม" กับ "ร้านยกเลิก" ควรเช็คแพ็กเกจ OA ปัจจุบันด้วย
+
+## สิ่งที่ได้เรียนในโค้ดนี้ (แผนที่การเรียน)
+
+### Goroutine และ concurrency ใน Go
+
+| Pattern | ไฟล์ |
+|---|---|
+| errgroup + context = รันหลาย goroutine แล้วปิดพร้อมกันอย่างเรียบร้อย | `cmd/server/main.go` |
+| goroutine เดียวเป็นเจ้าของ state, คุยผ่าน channel (ไม่ต้องมี mutex) | `realtime/hub.go` |
+| non-blocking send (`select` + `default`) กัน client ช้าถ่วงทั้งระบบ | `realtime/hub.go` |
+| worker pool อ่านจาก channel ที่จำกัดขนาด (backpressure) | `worker/webhook.go` |
+| worker pool + rate limiter ร่วม + wake channel | `worker/notifier.go` |
+| `time.Ticker` สำหรับงานรอบๆ | `worker/expirer.go` |
+| SSE: 1 connection = 1 goroutine, ล้าง write deadline, heartbeat | `httpapi/stream.go` |
+| `sync.Mutex` ป้องกัน map ที่หลาย goroutine ใช้ร่วม | `line/cache.go` |
+
+### ความถูกต้องเมื่อมีคนทำพร้อมกัน (สำคัญกว่า "scale")
+
+| ปัญหา | วิธีแก้ | ไฟล์ |
+|---|---|---|
+| ขายเกินจำนวนที่มี | conditional upsert ใน statement เดียว | `store/orders.go` `reserveStockSQL` |
+| deadlock | ล็อกแถวเรียงตาม id เสมอ | `store/orders.go` |
+| กดสั่งซ้ำ / retry | Idempotency-Key + unique constraint | `store/orders.go` `CreateOrder` |
+| ร้านกด "พร้อม" ขณะลูกค้ากด "ยกเลิก" | `SELECT ... FOR UPDATE` + state machine | `store/orders.go` `Transition` |
+| เปลี่ยนสถานะสำเร็จแต่ส่ง LINE ไม่ได้ (หรือกลับกัน) | transactional outbox | `notifications` table |
+| หลาย worker หยิบงานเดียวกัน | `FOR UPDATE SKIP LOCKED` + lease | `store/notifications.go` |
+| LINE ส่ง webhook ซ้ำ | เก็บ `webhookEventId` | `processed_webhook_events` |
+| push ซ้ำตอน retry | `X-Line-Retry-Key` | `line/line.go` |
+| event หล่นจาก stream | จอครัวโหลดรายการใหม่ทั้งหมดทุกครั้งที่ต่อกลับ | `web/src/ShopPage.tsx` |
+
+### แบบฝึกหัดที่แนะนำ (ทำทีละข้อ)
+
+1. **Load test**: เขียน k6 script จำลองลูกค้า 200 คนสั่งในเวลา 5 นาที แล้ววัด p95 latency หาว่าคอขวดอยู่ที่ไหน (ใบ้: แถว `daily_counters`)
+2. **รัน backend 2 ตัวพร้อมกัน** (คนละ port) แล้วดูว่าจอครัวที่ต่ออีกตัวไม่เห็นออเดอร์ realtime แก้ด้วย Postgres `LISTEN/NOTIFY`
+3. **singleflight** ใน `line/cache.go` เพื่อกันการเรียก LINE ซ้ำเมื่อ token ใหม่เข้ามาพร้อมกันหลาย request
+4. **Metrics**: export จำนวน `hub.Dropped()`, ความยาวคิว webhook, จำนวน notification ค้าง ด้วย Prometheus
+5. **Time slot / capacity** (Phase 1): จำกัดจำนวนจานต่อ 15 นาที
+
+## Roadmap
+
+- [x] **Phase 0**: LIFF เมนู, สั่ง, จอครัว realtime, แจ้งเตือนตอนอาหารพร้อม, จ่ายตอนรับ
+- [ ] **Phase 1**: เลือกเวลารับ + จำกัด capacity ครัวต่อช่วงเวลา
+- [ ] **Phase 2**: PromptPay QR + ตรวจสลิป (`InitialStatus = PENDING_PAYMENT`, expirer เริ่มทำงานจริง)
+- [ ] **Phase 3**: สั่งด้วยข้อความในแชท ผ่าน LLM (structured output → ตะกร้า → ลูกค้ากดยืนยัน) + eval set
+- [ ] **Phase 4**: load test, observability, deploy

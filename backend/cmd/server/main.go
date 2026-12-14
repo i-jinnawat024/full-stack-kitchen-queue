@@ -1,0 +1,148 @@
+// Command server runs the whole backend in one process: the HTTP API, the
+// kitchen event hub and the background workers.
+//
+// Every long-running piece is a goroutine started from an errgroup. They all
+// share one context: Ctrl-C or SIGTERM cancels it, each goroutine winds down,
+// and main returns only when all of them have stopped (graceful shutdown).
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"lineorder/internal/config"
+	"lineorder/internal/httpapi"
+	"lineorder/internal/line"
+	"lineorder/internal/realtime"
+	"lineorder/internal/service"
+	"lineorder/internal/store"
+	"lineorder/internal/worker"
+)
+
+func main() {
+	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	if err := run(log); err != nil {
+		log.Error("server stopped with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if cfg.DevAuth {
+		log.Warn("DEV_AUTH is on: anyone can act as any customer. Local development only.",
+			"shop_pin", cfg.ShopPIN)
+	}
+
+	st, err := store.New(ctx, cfg.DatabaseURL, cfg.Location)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.Migrate(ctx); err != nil {
+		return err
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		log.Info("migrations applied")
+		return nil
+	}
+
+	// LINE: the real client when a token is configured, otherwise one that
+	// only logs, so everything runs locally without a LINE account.
+	var (
+		pusher   line.Pusher
+		replier  line.Replier
+		verifier line.IDTokenVerifier
+	)
+	if cfg.LineChannelAccessToken != "" {
+		c := line.NewClient(cfg.LineChannelAccessToken, cfg.LineLoginChannelID)
+		pusher, replier = c, c
+	} else {
+		fake := line.LogClient{Log: log}
+		pusher, replier = fake, fake
+		log.Warn("LINE_CHANNEL_ACCESS_TOKEN not set: LINE messages are logged, not sent")
+	}
+	if cfg.LineLoginChannelID != "" {
+		verifier = line.NewCachingVerifier(line.NewClient("", cfg.LineLoginChannelID), 5*time.Minute)
+	}
+
+	hub := realtime.NewHub()
+	notifier := worker.NewNotifier(st, pusher, cfg.NotifyWorkers, log)
+	orders := service.NewOrders(st, hub, notifier.Wake)
+
+	// Bounded queue between the webhook handler and its workers. Its size is
+	// a deliberate limit: when it is full the handler says 503 (backpressure)
+	// instead of letting memory grow without bound.
+	webhookEvents := make(chan line.Event, 256)
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	srv := &http.Server{
+		Addr: cfg.HTTPAddr,
+		Handler: httpapi.NewHandler(httpapi.Deps{
+			Orders:            orders,
+			Store:             st,
+			Hub:               hub,
+			Verifier:          verifier,
+			DevAuth:           cfg.DevAuth,
+			ShopPIN:           cfg.ShopPIN,
+			SessionSecret:     cfg.SessionSecret,
+			LineChannelSecret: cfg.LineChannelSecret,
+			WebhookEvents:     webhookEvents,
+			AppCtx:            gctx,
+			Log:               log,
+			WebDir:            cfg.WebDir,
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second, // the SSE handler lifts this for its own stream
+		IdleTimeout:       120 * time.Second,
+	}
+
+	liffURL := "https://liff.line.me/" + cfg.LiffID
+	if cfg.LiffID == "" {
+		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
+	}
+
+	g.Go(func() error { hub.Run(gctx); return nil })
+	g.Go(func() error { return notifier.Run(gctx) })
+	g.Go(func() error {
+		w := &worker.WebhookWorker{Store: st, Replier: replier, LiffURL: liffURL, Workers: cfg.WebhookWorkers, Log: log}
+		return w.Run(gctx, webhookEvents)
+	})
+	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, cfg.PendingPaymentTTL, log) })
+	g.Go(func() error {
+		log.Info("listening", "addr", cfg.HTTPAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+	g.Go(func() error {
+		<-gctx.Done()
+		log.Info("shutting down")
+		// Stop accepting connections and give in-flight requests 10s to
+		// finish. Use a fresh context: gctx is already cancelled.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	})
+
+	err = g.Wait()
+	log.Info("all goroutines stopped")
+	return err
+}

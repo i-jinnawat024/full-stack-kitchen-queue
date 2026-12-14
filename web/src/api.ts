@@ -1,0 +1,126 @@
+export type Status =
+  | 'PENDING_PAYMENT'
+  | 'CONFIRMED'
+  | 'PREPARING'
+  | 'READY'
+  | 'PICKED_UP'
+  | 'CANCELLED'
+  | 'EXPIRED'
+
+export interface MenuItem {
+  id: number
+  name: string
+  price_satang: number
+  is_available: boolean
+  daily_limit: number | null
+  sold_today: number
+  remaining: number | null
+  options: string[]
+}
+
+export interface OrderItem {
+  menu_item_id: number
+  name: string
+  price_satang: number
+  qty: number
+  options: string[]
+}
+
+export interface Order {
+  id: string
+  order_no: string
+  status: Status
+  total_satang: number
+  note: string
+  items: OrderItem[]
+  created_at: string
+  updated_at: string
+}
+
+export interface CartLine {
+  menu_item_id: number
+  qty: number
+  options: string[]
+}
+
+export class ApiError extends Error {
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+type HeaderSource = () => Promise<Record<string, string>>
+let authHeaders: HeaderSource = async () => ({})
+
+/** Set once at startup: LIFF bearer token, or X-Dev-User in dev mode. */
+export function setAuthHeaders(fn: HeaderSource) {
+  authHeaders = fn
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {},
+): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(await authHeaders()),
+      ...extraHeaders,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    let code = 'error'
+    let message = `เกิดข้อผิดพลาด (${res.status})`
+    try {
+      const j = await res.json()
+      code = j.error.code
+      message = j.error.message
+    } catch {
+      // not JSON; keep the generic message
+    }
+    throw new ApiError(res.status, code, message)
+  }
+  if (res.status === 204) return undefined as T
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  menu: () => request<{ items: MenuItem[] }>('GET', '/api/menu'),
+  createOrder: (items: CartLine[], note: string, idempotencyKey: string) =>
+    request<Order>('POST', '/api/orders', { items, note }, { 'Idempotency-Key': idempotencyKey }),
+  myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
+  cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
+
+  shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }),
+  shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
+  shopSetStatus: (id: string, status: Status) =>
+    request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
+  shopMenu: () => request<{ items: MenuItem[] }>('GET', '/api/shop/menu'),
+  shopSetAvailable: (id: number, isAvailable: boolean) =>
+    request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
+}
+
+export const baht = (satang: number) =>
+  (satang / 100).toLocaleString('th-TH', { maximumFractionDigits: 2 }) + ' ฿'
+
+export const statusLabel: Record<Status, string> = {
+  PENDING_PAYMENT: 'รอชำระเงิน',
+  CONFIRMED: 'รับออเดอร์แล้ว',
+  PREPARING: 'กำลังทำ',
+  READY: 'พร้อมรับ',
+  PICKED_UP: 'รับแล้ว',
+  CANCELLED: 'ยกเลิก',
+  EXPIRED: 'หมดเวลา',
+}
+
+export const timeOf = (iso: string) =>
+  new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })

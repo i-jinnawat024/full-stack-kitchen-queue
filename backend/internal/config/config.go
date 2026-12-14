@@ -1,0 +1,115 @@
+// Package config reads settings from environment variables.
+package config
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+	_ "time/tzdata" // so Asia/Bangkok works in minimal containers too
+)
+
+type Config struct {
+	HTTPAddr    string
+	DatabaseURL string
+	WebDir      string
+
+	DevAuth       bool // accept X-Dev-User instead of a LINE login; local only
+	ShopPIN       string
+	SessionSecret []byte
+
+	LineChannelSecret      string // Messaging API: verifies webhooks
+	LineChannelAccessToken string // Messaging API: reply / push
+	LineLoginChannelID     string // LINE Login channel of the LIFF app
+	LiffID                 string
+
+	Location          *time.Location
+	PendingPaymentTTL time.Duration
+	NotifyWorkers     int
+	WebhookWorkers    int
+}
+
+func Load() (Config, error) {
+	c := Config{
+		HTTPAddr:               env("HTTP_ADDR", ":8080"),
+		DatabaseURL:            env("DATABASE_URL", "postgres://food:food@localhost:5433/food?sslmode=disable"),
+		WebDir:                 env("WEB_DIR", ""),
+		DevAuth:                envBool("DEV_AUTH", false),
+		ShopPIN:                env("SHOP_PIN", ""),
+		SessionSecret:          []byte(env("SESSION_SECRET", "")),
+		LineChannelSecret:      env("LINE_CHANNEL_SECRET", ""),
+		LineChannelAccessToken: env("LINE_CHANNEL_ACCESS_TOKEN", ""),
+		LineLoginChannelID:     env("LINE_LOGIN_CHANNEL_ID", ""),
+		LiffID:                 env("LIFF_ID", ""),
+		PendingPaymentTTL:      envDuration("PENDING_PAYMENT_TTL", 15*time.Minute),
+		NotifyWorkers:          envInt("NOTIFY_WORKERS", 2),
+		WebhookWorkers:         envInt("WEBHOOK_WORKERS", 4),
+	}
+	loc, err := time.LoadLocation(env("SHOP_TIMEZONE", "Asia/Bangkok"))
+	if err != nil {
+		return c, fmt.Errorf("SHOP_TIMEZONE: %w", err)
+	}
+	c.Location = loc
+
+	if c.DevAuth {
+		if env("APP_ENV", "development") == "production" {
+			return c, errors.New("DEV_AUTH must not be enabled when APP_ENV=production")
+		}
+		if c.ShopPIN == "" {
+			c.ShopPIN = "1234"
+		}
+		if len(c.SessionSecret) == 0 {
+			c.SessionSecret = make([]byte, 32)
+			_, _ = rand.Read(c.SessionSecret) // shop must log in again after restart; fine in dev
+		}
+		return c, nil
+	}
+
+	var missing []string
+	if c.LineLoginChannelID == "" {
+		missing = append(missing, "LINE_LOGIN_CHANNEL_ID")
+	}
+	if len(c.ShopPIN) < 4 {
+		missing = append(missing, "SHOP_PIN (at least 4 characters)")
+	}
+	if len(c.SessionSecret) < 32 {
+		missing = append(missing, "SESSION_SECRET (at least 32 characters)")
+	}
+	if len(missing) > 0 {
+		return c, fmt.Errorf("missing config: %v (or set DEV_AUTH=true for local development)", missing)
+	}
+	return c, nil
+}
+
+func env(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
+func envBool(key string, def bool) bool {
+	b, err := strconv.ParseBool(env(key, strconv.FormatBool(def)))
+	if err != nil {
+		return def
+	}
+	return b
+}
+
+func envInt(key string, def int) int {
+	n, err := strconv.Atoi(env(key, strconv.Itoa(def)))
+	if err != nil || n < 1 {
+		return def
+	}
+	return n
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	d, err := time.ParseDuration(env(key, def.String()))
+	if err != nil {
+		return def
+	}
+	return d
+}

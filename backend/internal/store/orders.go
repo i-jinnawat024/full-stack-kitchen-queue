@@ -1,0 +1,331 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"lineorder/internal/order"
+)
+
+// CreateOrder validates the cart, reserves daily stock and stores the order in
+// one transaction. The bool is true when a new order was created, and false
+// when the idempotency key matched an order that already exists (a retried
+// or double-tapped request), in which case that order is returned.
+func (s *Store) CreateOrder(ctx context.Context, in order.CreateInput) (order.Order, bool, error) {
+	if err := order.ValidateCart(in.Lines, in.Note); err != nil {
+		return order.Order{}, false, err
+	}
+
+	// Fast path: this exact request was already handled.
+	if o, err := s.orderByIdempotencyKey(ctx, in.LineUserID, in.IdempotencyKey); err == nil {
+		return o, false, nil
+	} else if !errors.Is(err, order.ErrNotFound) {
+		return order.Order{}, false, err
+	}
+
+	var id string
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		id, err = s.insertOrder(ctx, tx, in)
+		return err
+	})
+	// Two identical requests can both pass the fast path at the same moment.
+	// The unique constraint lets only one insert win; the loser's transaction
+	// rolls back (stock included) and it returns the winner's order.
+	if isUniqueViolation(err, "orders_idempotency_uniq") {
+		o, err := s.orderByIdempotencyKey(ctx, in.LineUserID, in.IdempotencyKey)
+		return o, false, err
+	}
+	if err != nil {
+		return order.Order{}, false, err
+	}
+	o, err := s.GetOrder(ctx, id)
+	return o, true, err
+}
+
+// reserveStockSQL adds qty to today's sold count only if it stays within the
+// limit. It is one atomic statement, so 50 customers racing for the last 10
+// plates can never oversell: the row lock makes them take turns, and the
+// WHERE clause refuses anyone who would go over.
+const reserveStockSQL = `
+INSERT INTO menu_daily_sales (menu_item_id, sale_date, sold)
+VALUES ($1, $2::date, $3)
+ON CONFLICT (menu_item_id, sale_date)
+DO UPDATE SET sold = menu_daily_sales.sold + EXCLUDED.sold
+WHERE menu_daily_sales.sold + EXCLUDED.sold <= $4
+RETURNING sold`
+
+func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput) (string, error) {
+	saleDate := s.today()
+
+	ids := make([]int64, 0, len(in.Lines))
+	for _, l := range in.Lines {
+		ids = append(ids, l.MenuItemID)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id, name, price_satang, is_available, daily_limit, options
+		FROM menu_items WHERE id = ANY($1)`, ids)
+	if err != nil {
+		return "", err
+	}
+	menuList, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (order.MenuItem, error) {
+		var m order.MenuItem
+		err := row.Scan(&m.ID, &m.Name, &m.PriceSatang, &m.IsAvailable, &m.DailyLimit, &m.Options)
+		return m, err
+	})
+	if err != nil {
+		return "", err
+	}
+	menu := make(map[int64]order.MenuItem, len(menuList))
+	for _, m := range menuList {
+		menu[m.ID] = m
+	}
+
+	// Price every line from the database. Never trust a price from the client.
+	items := make([]order.Item, 0, len(in.Lines))
+	qtyByItem := map[int64]int{}
+	var total int64
+	for _, l := range in.Lines {
+		m, ok := menu[l.MenuItemID]
+		if !ok {
+			return "", &order.ValidationError{Msg: "ไม่พบเมนูที่เลือก"}
+		}
+		if !m.IsAvailable {
+			return "", &order.SoldOutError{ItemName: m.Name}
+		}
+		opts, err := order.NormalizeOptions(l.Options, m.Options, m.Name)
+		if err != nil {
+			return "", err
+		}
+		items = append(items, order.Item{
+			MenuItemID: m.ID, Name: m.Name, PriceSatang: m.PriceSatang, Qty: l.Qty, Options: opts,
+		})
+		qtyByItem[m.ID] += l.Qty
+		total += m.PriceSatang * int64(l.Qty)
+	}
+
+	// Reserve stock in ascending id order. Every transaction locks rows in the
+	// same order, so two orders for the same dishes can never deadlock.
+	for _, id := range slices.Sorted(maps.Keys(qtyByItem)) {
+		m := menu[id]
+		if m.DailyLimit == nil {
+			continue
+		}
+		qty := qtyByItem[id]
+		if qty > *m.DailyLimit {
+			return "", &order.SoldOutError{ItemName: m.Name}
+		}
+		var sold int
+		err := tx.QueryRow(ctx, reserveStockSQL, id, saleDate, qty, *m.DailyLimit).Scan(&sold)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", &order.SoldOutError{ItemName: m.Name}
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+
+	// Every order of the day updates this one row, so order creation is
+	// serialized here. That is fine for one shop (a few orders per second at
+	// most) and a good thing to measure when you load test.
+	var no int
+	err = tx.QueryRow(ctx, `
+		INSERT INTO daily_counters (sale_date, last_no) VALUES ($1::date, 1)
+		ON CONFLICT (sale_date) DO UPDATE SET last_no = daily_counters.last_no + 1
+		RETURNING last_no`, saleDate).Scan(&no)
+	if err != nil {
+		return "", err
+	}
+
+	var id string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO orders (order_no, sale_date, line_user_id, status, total_satang, note, idempotency_key)
+		VALUES ($1, $2::date, $3, $4, $5, $6, $7)
+		RETURNING id::text`,
+		fmt.Sprintf("%03d", no), saleDate, in.LineUserID, string(order.InitialStatus),
+		total, in.Note, in.IdempotencyKey).Scan(&id)
+	if err != nil {
+		return "", err
+	}
+
+	// A batch sends all inserts in one network round trip.
+	batch := &pgx.Batch{}
+	for i, it := range items {
+		batch.Queue(`
+			INSERT INTO order_items (order_id, line_no, menu_item_id, name_snapshot, price_snapshot, qty, options)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)`,
+			id, i+1, it.MenuItemID, it.Name, it.PriceSatang, it.Qty, it.Options)
+	}
+	batch.Queue(`INSERT INTO order_events (order_id, from_status, to_status, actor) VALUES ($1::uuid, NULL, $2, $3)`,
+		id, string(order.InitialStatus), string(order.ActorCustomer))
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// Transition moves an order to a new status, enforcing the state machine and
+// who may do what. Related writes (audit event, stock release, LINE message)
+// happen in the same transaction, so they all happen or none do.
+func (s *Store) Transition(ctx context.Context, id string, to order.Status, actor order.Actor) (order.Order, error) {
+	if !to.Valid() {
+		return order.Order{}, order.ErrInvalidTransition
+	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var from, owner, orderNo, saleDate string
+		// FOR UPDATE locks the row: if the cook taps "ready" while the
+		// customer taps "cancel", one waits for the other and then sees the
+		// new status, so only one of them succeeds.
+		err := tx.QueryRow(ctx, `
+			SELECT status, line_user_id, order_no, sale_date::text
+			FROM orders WHERE id = $1::uuid FOR UPDATE`, id).Scan(&from, &owner, &orderNo, &saleDate)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return order.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		fromStatus := order.Status(from)
+
+		if actor.Kind == order.ActorCustomer {
+			if actor.LineUserID != owner {
+				return order.ErrNotFound // do not reveal that someone else's order exists
+			}
+			if to != order.StatusCancelled || !order.CustomerMayCancel(fromStatus) {
+				return order.ErrInvalidTransition
+			}
+		}
+		if !order.CanTransition(fromStatus, to) {
+			return order.ErrInvalidTransition
+		}
+
+		if _, err := tx.Exec(ctx, `UPDATE orders SET status = $2, updated_at = now() WHERE id = $1::uuid`,
+			id, string(to)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO order_events (order_id, from_status, to_status, actor)
+			VALUES ($1::uuid, $2, $3, $4)`, id, from, string(to), string(actor.Kind)); err != nil {
+			return err
+		}
+		if to.ReleasesStock() {
+			if _, err := tx.Exec(ctx, `
+				UPDATE menu_daily_sales m SET sold = GREATEST(m.sold - x.qty, 0)
+				FROM (SELECT menu_item_id, SUM(qty) AS qty FROM order_items
+				      WHERE order_id = $1::uuid GROUP BY menu_item_id) x
+				WHERE m.menu_item_id = x.menu_item_id AND m.sale_date = $2::date`,
+				id, saleDate); err != nil {
+				return err
+			}
+		}
+		if msg := order.NotificationFor(to, orderNo, actor); msg != "" {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO notifications (order_id, line_user_id, message) VALUES ($1::uuid, $2, $3)`,
+				id, owner, msg); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return order.Order{}, err
+	}
+	return s.GetOrder(ctx, id)
+}
+
+const orderColumns = `o.id::text, o.order_no, o.line_user_id, o.status, o.total_satang, o.note, o.created_at, o.updated_at`
+
+func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
+	return s.oneOrder(ctx, `WHERE o.id = $1::uuid`, id)
+}
+
+func (s *Store) orderByIdempotencyKey(ctx context.Context, userID, key string) (order.Order, error) {
+	return s.oneOrder(ctx, `WHERE o.line_user_id = $1 AND o.idempotency_key = $2`, userID, key)
+}
+
+func (s *Store) ListOrdersForUser(ctx context.Context, userID string, limit int) ([]order.Order, error) {
+	return s.queryOrders(ctx, s.pool, `WHERE o.line_user_id = $1 ORDER BY o.created_at DESC LIMIT $2`, userID, limit)
+}
+
+// ListActiveOrders is what the kitchen board shows, oldest first.
+func (s *Store) ListActiveOrders(ctx context.Context) ([]order.Order, error) {
+	statuses := make([]string, len(order.ActiveStatuses))
+	for i, st := range order.ActiveStatuses {
+		statuses[i] = string(st)
+	}
+	return s.queryOrders(ctx, s.pool, `WHERE o.status = ANY($1) ORDER BY o.created_at`, statuses)
+}
+
+// StalePendingOrderIDs lists unpaid orders older than ttl, for the expirer.
+func (s *Store) StalePendingOrderIDs(ctx context.Context, ttl time.Duration) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text FROM orders
+		WHERE status = $1 AND created_at < now() - make_interval(secs => $2)
+		ORDER BY created_at LIMIT 100`, string(order.StatusPendingPayment), ttl.Seconds())
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (s *Store) oneOrder(ctx context.Context, where string, args ...any) (order.Order, error) {
+	list, err := s.queryOrders(ctx, s.pool, where, args...)
+	if err != nil {
+		return order.Order{}, err
+	}
+	if len(list) == 0 {
+		return order.Order{}, order.ErrNotFound
+	}
+	return list[0], nil
+}
+
+// queryOrders loads orders and then all their items in a second query
+// (two queries total, not 1 + N), and stitches them together in Go.
+func (s *Store) queryOrders(ctx context.Context, q querier, where string, args ...any) ([]order.Order, error) {
+	rows, err := q.Query(ctx, `SELECT `+orderColumns+` FROM orders o `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	orders, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (order.Order, error) {
+		var o order.Order
+		var status string
+		err := row.Scan(&o.ID, &o.OrderNo, &o.LineUserID, &status, &o.TotalSatang, &o.Note, &o.CreatedAt, &o.UpdatedAt)
+		o.Status = order.Status(status)
+		o.Items = []order.Item{}
+		return o, err
+	})
+	if err != nil || len(orders) == 0 {
+		return orders, err
+	}
+
+	ids := make([]string, len(orders))
+	byID := make(map[string]*order.Order, len(orders))
+	for i := range orders {
+		ids[i] = orders[i].ID
+		byID[orders[i].ID] = &orders[i]
+	}
+	itemRows, err := q.Query(ctx, `
+		SELECT order_id::text, menu_item_id, name_snapshot, price_snapshot, qty, options
+		FROM order_items WHERE order_id = ANY($1::uuid[]) ORDER BY order_id, line_no`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer itemRows.Close()
+	for itemRows.Next() {
+		var orderID string
+		var it order.Item
+		if err := itemRows.Scan(&orderID, &it.MenuItemID, &it.Name, &it.PriceSatang, &it.Qty, &it.Options); err != nil {
+			return nil, err
+		}
+		if o := byID[orderID]; o != nil {
+			o.Items = append(o.Items, it)
+		}
+	}
+	return orders, itemRows.Err()
+}

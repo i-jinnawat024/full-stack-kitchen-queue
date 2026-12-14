@@ -1,0 +1,63 @@
+// Package service glues the store to the side effects that follow a
+// committed change: telling kitchen screens and waking the notifier.
+package service
+
+import (
+	"context"
+	"time"
+
+	"lineorder/internal/order"
+	"lineorder/internal/realtime"
+	"lineorder/internal/store"
+)
+
+type Orders struct {
+	store    *store.Store
+	hub      *realtime.Hub
+	onNotify func() // wakes the notifier so a push goes out right away
+}
+
+func NewOrders(st *store.Store, hub *realtime.Hub, onNotify func()) *Orders {
+	return &Orders{store: st, hub: hub, onNotify: onNotify}
+}
+
+func (s *Orders) Create(ctx context.Context, in order.CreateInput) (order.Order, bool, error) {
+	o, created, err := s.store.CreateOrder(ctx, in)
+	// Publish only after commit, and only for a new order (not an
+	// idempotent replay), so screens never see something that was rolled back.
+	if err == nil && created {
+		s.hub.Publish(event("order.created", o))
+	}
+	return o, created, err
+}
+
+func (s *Orders) Transition(ctx context.Context, id string, to order.Status, actor order.Actor) (order.Order, error) {
+	o, err := s.store.Transition(ctx, id, to, actor)
+	if err != nil {
+		return o, err
+	}
+	s.hub.Publish(event("order.updated", o))
+	s.onNotify()
+	return o, nil
+}
+
+// ExpireStale moves unpaid orders older than ttl to EXPIRED and returns how
+// many it changed. Another request may change an order between the list and
+// the update; that one fails with ErrInvalidTransition and is skipped.
+func (s *Orders) ExpireStale(ctx context.Context, ttl time.Duration) (int, error) {
+	ids, err := s.store.StalePendingOrderIDs(ctx, ttl)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		if _, err := s.Transition(ctx, id, order.StatusExpired, order.Actor{Kind: order.ActorSystem}); err == nil {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func event(typ string, o order.Order) realtime.Event {
+	return realtime.Event{Type: typ, OrderID: o.ID, OrderNo: o.OrderNo, Status: string(o.Status)}
+}
