@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError, baht, clock, minuteToClock, statusLabel, timeOf, type CustomerSlot, type MenuItem, type Order } from './api'
 import { initCustomerAuth, type Session } from './auth'
 
@@ -28,10 +28,16 @@ export default function CustomerPage() {
   const [hours, setHours] = useState('')
   const [pickup, setPickup] = useState<string | null>(null) // what the customer tapped
 
-  // One idempotency key per cart and pickup time. A double tap or a retry after a network
-  // error reuses it, so the server creates the order at most once. Changing
-  // the cart means a different order, so the key is thrown away.
-  const idemKey = useRef<string | null>(null)
+  // One submission attempt: the idempotency key together with the pickup time
+  // that was sent with it. If the answer is lost (network drop, server error)
+  // the customer taps again and we resend the SAME key and the SAME time, so
+  // the server returns the order it already created instead of making a second.
+  //
+  // It is cleared only by what the customer does (edit the cart or note, tap a
+  // slot) or when the server clearly says no. It is deliberately NOT cleared
+  // when the displayed slot changes by itself: the slot list refreshes every
+  // 20 s, and an order that just committed makes its own slot look fuller.
+  const [attempt, setAttempt] = useState<{ key: string; pickupAt: string } | null>(null)
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
@@ -95,12 +101,12 @@ export default function CustomerPage() {
   const chosen = slots.find((sl) => sl.start === pickup && fits(sl)) ?? slots.find(fits)
   const pickupChanged = pickup !== null && chosen !== undefined && chosen.start !== pickup
 
-  // A new cart or a new pickup time is a different order, so it gets a new key.
-  useEffect(() => {
-    idemKey.current = null
-  }, [cart, note, chosen?.start])
+  // What the confirm button will send: the pending attempt's time if there is
+  // one, else the slot we are showing as selected.
+  const submitAt = attempt?.pickupAt ?? chosen?.start
 
   function add(item: MenuItem, options: string[]) {
+    setAttempt(null) // a changed cart is a different order
     const key = lineKey(item.id, options)
     setCart((c) => {
       const found = c.find((l) => l.key === key)
@@ -110,23 +116,26 @@ export default function CustomerPage() {
   }
 
   function changeQty(key: string, delta: number) {
+    setAttempt(null)
     setCart((c) =>
       c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0),
     )
   }
 
   async function submit() {
-    if (!chosen) return
+    if (!submitAt) return
+    const current = attempt ?? { key: crypto.randomUUID(), pickupAt: submitAt }
+    setAttempt(current)
     setError('')
     setSubmitting(true)
-    idemKey.current ??= crypto.randomUUID()
     try {
       await api.createOrder(
         cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })),
         note.trim(),
-        chosen.start,
-        idemKey.current,
+        current.pickupAt,
+        current.key,
       )
+      setAttempt(null)
       setCart([])
       setNote('')
       setPickup(null)
@@ -134,9 +143,16 @@ export default function CustomerPage() {
       window.scrollTo({ top: 0, behavior: 'smooth' })
       await Promise.all([loadOrders(), loadMenu()])
     } catch (e) {
-      // Keep the cart and the key: tapping again safely retries the same order.
-      setError(e instanceof Error ? e.message : String(e))
-      if (e instanceof ApiError) {
+      // 4xx: the server answered and refused, so nothing was created and the
+      // next tap should start a fresh attempt. No answer, or a 5xx: the order
+      // may exist, so keep the attempt and tap again to find out safely.
+      const outcomeUnknown = !(e instanceof ApiError) || e.status >= 500
+      if (outcomeUnknown) {
+        setError('ส่งออเดอร์ไม่สำเร็จ ตรวจการเชื่อมต่อแล้วกดยืนยันอีกครั้งได้เลย ระบบจะไม่สั่งซ้ำ')
+        loadOrders().catch(() => {}) // if it did go through, show it at the top
+      } else {
+        setAttempt(null)
+        setError(e.message)
         if (e.code === 'sold_out') loadMenu().catch(() => {})
         // The slot filled up, passed, or the shop paused: show what is open now.
         if (['slot_full', 'slot_unavailable', 'closed'].includes(e.code)) loadSlots().catch(() => {})
@@ -271,7 +287,10 @@ export default function CustomerPage() {
                         key={sl.start}
                         className={`slot ${chosen?.start === sl.start ? 'on' : ''}`}
                         disabled={!ok}
-                        onClick={() => setPickup(sl.start)}
+                        onClick={() => {
+                          setAttempt(null) // the customer chose a different time on purpose
+                          setPickup(sl.start)
+                        }}
                       >
                         {clock(sl.start)}
                         {!ok && <small>{sl.remaining === 0 ? 'เต็ม' : 'ที่ไม่พอ'}</small>}
@@ -282,7 +301,7 @@ export default function CustomerPage() {
                 {pickupChanged && chosen && (
                   <p className="small warn-text">ช่วงที่เลือกไว้เต็มแล้ว ระบบเปลี่ยนเป็น {clock(chosen.start)} น.</p>
                 )}
-                {!chosen && <p className="small warn-text">ช่วงเวลาที่เหลือไม่พอสำหรับออเดอร์ขนาดนี้ ลองลดจำนวนจาน</p>}
+                {!chosen && !attempt && <p className="small warn-text">ช่วงเวลาที่เหลือไม่พอสำหรับออเดอร์ขนาดนี้ ลองลดจำนวนจาน</p>}
               </>
             )}
           </div>
@@ -291,7 +310,10 @@ export default function CustomerPage() {
             <textarea
               value={note}
               maxLength={200}
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => {
+                setAttempt(null)
+                setNote(e.target.value)
+              }}
               placeholder="เช่น แยกถุง, มารับ 12:15"
             />
           </label>
@@ -300,8 +322,13 @@ export default function CustomerPage() {
             <strong>{baht(total)}</strong>
           </div>
           <p className="muted small">ชำระเงินตอนมารับอาหาร</p>
-          <button className="primary" disabled={submitting || cart.length === 0 || !chosen} onClick={submit}>
-            {submitting ? 'กำลังส่ง…' : chosen ? `ยืนยันสั่งอาหาร · รับ ${clock(chosen.start)} น.` : 'เลือกเวลารับอาหาร'}
+          {attempt && !submitting && (
+            <p className="small warn-text">
+              ออเดอร์ที่ส่งไปเมื่อสักครู่ยังไม่ทราบผล กดยืนยันอีกครั้งเพื่อตรวจสอบ ระบบจะไม่สั่งซ้ำ
+            </p>
+          )}
+          <button className="primary" disabled={submitting || cart.length === 0 || !submitAt} onClick={submit}>
+            {submitting ? 'กำลังส่ง…' : submitAt ? `ยืนยันสั่งอาหาร · รับ ${clock(submitAt)} น.` : 'เลือกเวลารับอาหาร'}
           </button>
         </section>
       )}
