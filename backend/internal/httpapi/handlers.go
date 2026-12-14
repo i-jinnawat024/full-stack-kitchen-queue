@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+
 	"lineorder/internal/order"
 	"lineorder/internal/promptpay"
 	"lineorder/internal/store"
@@ -118,6 +120,35 @@ func (a *api) myOrders(w http.ResponseWriter, r *http.Request, userID string) {
 		list[i] = a.withQR(list[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"orders": orEmpty(list)})
+}
+
+// getDraft returns a cart suggested from the customer's chat message, so the
+// ordering page can fill the cart. Not found covers missing, expired and
+// someone else's.
+func (a *api) getDraft(w http.ResponseWriter, r *http.Request, userID string) {
+	id := r.PathValue("id")
+	if _, err := uuid.Parse(id); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "ไม่พบรายการ")
+		return
+	}
+	d, err := a.Store.GetDraft(r.Context(), id, userID)
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+// devChat lets a developer type what a customer would send in LINE and see the
+// reply, without a LINE account. Registered only when DevAuth is on.
+func (a *api) devChat(w http.ResponseWriter, r *http.Request, userID string) {
+	var body struct {
+		Text string `json:"text"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"reply": a.Chat.Reply(r.Context(), userID, body.Text)})
 }
 
 func (a *api) getOrder(w http.ResponseWriter, r *http.Request, userID string) {

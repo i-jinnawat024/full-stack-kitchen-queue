@@ -31,6 +31,11 @@ type Config struct {
 	// or tax ID, or e-wallet ID. Empty turns PromptPay off (pay at pickup only).
 	PromptPayID string
 
+	// Ordering by chat message (Phase 3). Turned on by an API key; with none,
+	// every chat gets the ordering link as before.
+	AnthropicAPIKey string
+	AnthropicModel  string
+
 	Location          *time.Location
 	PendingPaymentTTL time.Duration // how long a PromptPay order may wait for the transfer
 	NotifyWorkers     int
@@ -50,6 +55,8 @@ func Load() (Config, error) {
 		LineLoginChannelID:     env("LINE_LOGIN_CHANNEL_ID", ""),
 		LiffID:                 env("LIFF_ID", ""),
 		PromptPayID:            env("PROMPTPAY_ID", ""),
+		AnthropicAPIKey:        env("ANTHROPIC_API_KEY", ""),
+		AnthropicModel:         env("ANTHROPIC_MODEL", "claude-opus-5-5"),
 		PendingPaymentTTL:      envDuration("PENDING_PAYMENT_TTL", 15*time.Minute),
 		NotifyWorkers:          envInt("NOTIFY_WORKERS", 2),
 		WebhookWorkers:         envInt("WEBHOOK_WORKERS", 4),

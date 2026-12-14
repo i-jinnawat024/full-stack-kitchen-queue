@@ -16,16 +16,28 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 
 	"lineorder/internal/config"
 	"lineorder/internal/httpapi"
 	"lineorder/internal/line"
+	"lineorder/internal/nlorder"
 	"lineorder/internal/realtime"
 	"lineorder/internal/service"
 	"lineorder/internal/store"
 	"lineorder/internal/worker"
 )
+
+// httpChat turns a possibly-nil *Service into an interface value that is truly
+// nil when chat ordering is off (a nil pointer inside an interface is not nil).
+func httpChat(c *nlorder.Service) httpapi.ChatReplier {
+	if c == nil {
+		return nil
+	}
+	return c
+}
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -91,6 +103,35 @@ func run(log *slog.Logger) error {
 
 	g, gctx := errgroup.WithContext(ctx)
 
+	liffURL := "https://liff.line.me/" + cfg.LiffID
+	if cfg.LiffID == "" {
+		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
+	}
+
+	// Ordering by chat message. Without a key the shop works exactly as in
+	// Phase 2: any chat is answered with the ordering link.
+	var chat *nlorder.Service
+	if cfg.AnthropicAPIKey != "" {
+		claude := nlorder.NewClaude(cfg.AnthropicModel, option.WithAPIKey(cfg.AnthropicAPIKey))
+		// Token counts only, never the customer's text: this is how the bill is watched.
+		claude.OnUsage = func(in, out int64) { log.Info("chat order model call", "input_tokens", in, "output_tokens", out) }
+		chat = &nlorder.Service{
+			Extractor: claude,
+			Menu:      st,
+			Drafts:    st,
+			LiffURL:   liffURL,
+			Loc:       cfg.Location,
+			Log:       log,
+			// One customer: 3 messages at once, then one every 10 s.
+			PerUser: nlorder.NewUserLimiter(10*time.Second, 3),
+			// The whole shop: at most 2 model calls a second (burst 10), which caps the bill.
+			Global: rate.NewLimiter(2, 10),
+		}
+		log.Info("chat ordering on", "model", cfg.AnthropicModel)
+	} else {
+		log.Info("ANTHROPIC_API_KEY not set: chat ordering is off, chats get the ordering link")
+	}
+
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewHandler(httpapi.Deps{
@@ -108,6 +149,7 @@ func run(log *slog.Logger) error {
 			WebDir:            cfg.WebDir,
 			PromptPayID:       cfg.PromptPayID,
 			PayWithin:         cfg.PendingPaymentTTL,
+			Chat:              httpChat(chat),
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -115,15 +157,11 @@ func run(log *slog.Logger) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	liffURL := "https://liff.line.me/" + cfg.LiffID
-	if cfg.LiffID == "" {
-		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
-	}
-
 	g.Go(func() error { hub.Run(gctx); return nil })
 	g.Go(func() error { return notifier.Run(gctx) })
 	g.Go(func() error {
 		w := &worker.WebhookWorker{Store: st, Replier: replier, LiffURL: liffURL, Workers: cfg.WebhookWorkers, Log: log}
+		w.Chat = httpChat(chat)
 		return w.Run(gctx, webhookEvents)
 	})
 	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, log) })
