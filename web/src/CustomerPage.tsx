@@ -55,11 +55,15 @@ export default function CustomerPage() {
   // 20 s, and an order that just committed makes its own slot look fuller.
   // The payment method belongs to the attempt too: a different method is a
   // different order, so choosing one clears the attempt.
+  // Set when the cart was filled from a chat message: what could not be used.
+  const [draftInfo, setDraftInfo] = useState<{ skipped: string[] } | null>(null)
+
   const [attempt, setAttempt] = useState<{ key: string; pickupAt: string; payment: PaymentMethod } | null>(null)
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
     setMenu(items)
+    return items
   }, [])
 
   const loadSlots = useCallback(async () => {
@@ -69,7 +73,57 @@ export default function CustomerPage() {
     setHours(`${minuteToClock(r.open_minute)}–${minuteToClock(r.close_minute)}`)
     setMethods(r.payment_methods)
     setPayMins(Math.max(1, Math.round(r.pay_within_secs / 60)))
+    return r.slots
   }, [])
+
+  // The shop's chat bot turned a message into a cart and sent the customer a
+  // link with ?draft=<id>. Fill the cart from it, but only with what the menu
+  // as it is right now still offers, and always let the customer review it:
+  // nothing is ordered until they tap confirm.
+  async function openDraft(items: MenuItem[], slotList: CustomerSlot[]) {
+    const id = new URLSearchParams(location.search).get('draft')
+    if (!id) return
+    // Remove it from the address so a reload or a shared link does not refill the cart.
+    const url = new URL(location.href)
+    url.searchParams.delete('draft')
+    history.replaceState(null, '', url)
+    try {
+      const d = await api.draft(id)
+      const skipped: string[] = []
+      const entries: CartEntry[] = []
+      for (const l of d.lines) {
+        const item = items.find((m) => m.id === l.menu_item_id)
+        if (!item || item.remaining === 0) {
+          skipped.push(item ? `${item.name} หมดแล้ว` : 'บางรายการไม่อยู่ในเมนูแล้ว')
+          continue
+        }
+        const options = l.options.filter((o) => item.options.includes(o))
+        const key = lineKey(item.id, options)
+        const qty = Math.min(Math.max(l.qty, 1), 20)
+        const found = entries.find((e) => e.key === key)
+        if (found) found.qty = Math.min(found.qty + qty, 20)
+        else entries.push({ key, item, qty, options })
+      }
+      if (entries.length === 0) {
+        setError('ตะกร้าจากข้อความนี้สั่งไม่ได้แล้ว เลือกจากเมนูได้เลยครับ')
+        return
+      }
+      setCart(entries)
+      setNote(d.note)
+      // The hint is in the shop's clock; slots display in the viewer's. Shop and customers share one zone (see clock()).
+      const hinted = slotList.find((sl) => clock(sl.start) === d.pickup_hint)
+      if (hinted) setPickup(hinted.start)
+      setDraftInfo({ skipped })
+      setView('cart')
+    } catch (e) {
+      // Expired, someone else's, or the network: fall back to the plain menu.
+      if (e instanceof ApiError && e.status === 404) {
+        setError('ลิงก์ตะกร้านี้หมดอายุแล้ว ลองพิมพ์สั่งใหม่หรือเลือกจากเมนูได้เลยครับ')
+      } else {
+        setError(e instanceof Error ? e.message : String(e))
+      }
+    }
+  }
 
   const loadOrders = useCallback(async () => {
     const { orders } = await api.myOrders()
@@ -80,9 +134,11 @@ export default function CustomerPage() {
     initCustomerAuth()
       .then(async (s) => {
         setSession(s)
-        await Promise.all([loadMenu(), loadOrders(), loadSlots()])
+        const [items, , slots] = await Promise.all([loadMenu(), loadOrders(), loadSlots()])
+        await openDraft(items, slots)
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+    // openDraft takes what it needs as arguments and runs once, at startup.
   }, [loadMenu, loadOrders, loadSlots])
 
   // Poll order status while the customer waits. Simple and good enough for
@@ -208,6 +264,8 @@ export default function CustomerPage() {
         {session.mode === 'dev' && <span className="badge warn">dev: {session.name}</span>}
       </header>
 
+      {session.mode === 'dev' && <DevChat />}
+
       {error && (
         <div className="alert" onClick={() => setError('')}>
           {error}
@@ -272,6 +330,16 @@ export default function CustomerPage() {
         </>
       ) : (
         <section className="cart">
+          {draftInfo && (
+            <div className="draft-banner">
+              <strong>ตะกร้านี้มาจากข้อความของคุณ</strong> ตรวจสอบรายการ จำนวน และเวลารับให้ถูกต้องก่อนกดยืนยัน ยังไม่ได้สั่งนะครับ
+              {draftInfo.skipped.map((s) => (
+                <div key={s} className="small warn-text">
+                  ⚠️ {s}
+                </div>
+              ))}
+            </div>
+          )}
           <button
             className="link"
             onClick={() => {
@@ -439,6 +507,42 @@ function MenuCard({
         {soldOut ? 'หมด' : inCart > 0 ? `+ เพิ่ม (มี ${inCart})` : '+ เพิ่ม'}
       </button>
     </div>
+  )
+}
+
+/**
+ * Dev only: stands in for the LINE chat. Type what a customer would send and
+ * see the reply the bot would push; the draft link opens in this page.
+ */
+function DevChat() {
+  const [text, setText] = useState('')
+  const [reply, setReply] = useState('')
+  const [busy, setBusy] = useState(false)
+  const draftId = /draft=([0-9a-f-]{36})/.exec(reply)?.[1]
+
+  async function send() {
+    setBusy(true)
+    try {
+      setReply((await api.devChat(text)).reply)
+    } catch (e) {
+      setReply(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <details className="dev-chat">
+      <summary>dev: จำลองแชท LINE</summary>
+      <div className="dev-chat-row">
+        <input value={text} maxLength={400} placeholder="เช่น กะเพราหมูกรอบ 2 ไม่เผ็ด ชาไทยเย็น 1 รับ 12:15" onChange={(e) => setText(e.target.value)} />
+        <button disabled={busy || !text.trim()} onClick={send}>
+          ส่ง
+        </button>
+      </div>
+      {reply && <pre className="dev-chat-reply">{reply}</pre>}
+      {draftId && <a href={`?draft=${draftId}`}>เปิดตะกร้าจากลิงก์นี้</a>}
+    </details>
   )
 }
 

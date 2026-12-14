@@ -29,8 +29,15 @@ type Deps struct {
 	Log               *slog.Logger
 	WebDir            string // built frontend to serve; empty in dev (Vite serves it)
 
+	Chat ChatReplier // nil: ordering by chat message is off
+
 	PromptPayID string        // empty: PromptPay is off
 	PayWithin   time.Duration // deadline for a PromptPay transfer
+}
+
+// ChatReplier turns a customer's chat message into the text to send back.
+type ChatReplier interface {
+	Reply(ctx context.Context, userID, text string) string
 }
 
 type api struct {
@@ -52,6 +59,11 @@ func NewHandler(d Deps) http.Handler {
 	// Customer (LIFF)
 	mux.HandleFunc("GET /api/menu", a.listMenu)
 	mux.HandleFunc("GET /api/slots", a.listSlots)
+	mux.Handle("GET /api/drafts/{id}", a.customer(a.getDraft))
+	if a.DevAuth && a.Chat != nil {
+		// Try chat ordering without a LINE account. Never exposed outside dev auth.
+		mux.Handle("POST /api/dev/chat", a.customer(a.devChat))
+	}
 	mux.Handle("POST /api/orders", a.customer(a.createOrder))
 	mux.Handle("GET /api/orders/mine", a.customer(a.myOrders))
 	mux.Handle("GET /api/orders/{id}", a.customer(a.getOrder))

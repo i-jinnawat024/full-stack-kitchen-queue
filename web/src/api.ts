@@ -70,6 +70,15 @@ export interface CartLine {
   options: string[]
 }
 
+/** A cart suggested from the customer's chat message. Nothing is reserved. */
+export interface Draft {
+  id: string
+  lines: CartLine[]
+  note: string
+  pickup_hint: string // "HH:MM" or ""
+  expires_at: string
+}
+
 export class ApiError extends Error {
   status: number
   code: string
@@ -144,6 +153,9 @@ export const api = {
       { items, note, pickup_at: pickupAt, payment_method: payment },
       { 'Idempotency-Key': idempotencyKey },
     ),
+  draft: (id: string) => request<Draft>('GET', `/api/drafts/${encodeURIComponent(id)}`),
+  /** Dev only: type what a customer would send in LINE and read the bot's reply. */
+  devChat: (text: string) => request<{ reply: string }>('POST', '/api/dev/chat', { text }),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
