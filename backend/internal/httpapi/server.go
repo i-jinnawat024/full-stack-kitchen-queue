@@ -48,6 +48,7 @@ func NewHandler(d Deps) http.Handler {
 
 	// Customer (LIFF)
 	mux.HandleFunc("GET /api/menu", a.listMenu)
+	mux.HandleFunc("GET /api/slots", a.listSlots)
 	mux.Handle("POST /api/orders", a.customer(a.createOrder))
 	mux.Handle("GET /api/orders/mine", a.customer(a.myOrders))
 	mux.Handle("GET /api/orders/{id}", a.customer(a.getOrder))
@@ -57,6 +58,8 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/shop/login", a.shopLogin)
 	mux.Handle("GET /api/shop/orders", a.shop(a.shopOrders))
 	mux.Handle("PATCH /api/shop/orders/{id}", a.shop(a.shopUpdateOrder))
+	mux.Handle("GET /api/shop/settings", a.shop(a.shopSettings))
+	mux.Handle("PATCH /api/shop/settings", a.shop(a.shopUpdateSettings))
 	mux.Handle("GET /api/shop/menu", a.shop(a.shopMenu))
 	mux.Handle("PATCH /api/shop/menu/{id}", a.shop(a.shopUpdateMenu))
 	mux.Handle("GET /api/shop/stream", a.shop(a.shopStream))

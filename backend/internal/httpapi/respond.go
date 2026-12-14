@@ -46,11 +46,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 func (a *api) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	var ve *order.ValidationError
 	var so *order.SoldOutError
+	var closed *order.ClosedError
+	var unavailable *order.SlotUnavailableError
+	var full *order.SlotFullError
 	switch {
 	case errors.As(err, &ve):
 		writeError(w, http.StatusBadRequest, "invalid", ve.Msg)
 	case errors.As(err, &so):
 		writeError(w, http.StatusConflict, "sold_out", so.Error())
+	case errors.As(err, &closed):
+		writeError(w, http.StatusConflict, "closed", closed.Error())
+	case errors.As(err, &unavailable):
+		writeError(w, http.StatusConflict, "slot_unavailable", unavailable.Error())
+	case errors.As(err, &full):
+		writeError(w, http.StatusConflict, "slot_full", full.Error())
 	case errors.Is(err, order.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "ไม่พบรายการ")
 	case errors.Is(err, order.ErrInvalidTransition):

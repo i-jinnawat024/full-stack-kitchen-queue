@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError, baht, statusLabel, timeOf, type MenuItem, type Order } from './api'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { api, ApiError, baht, clock, minuteToClock, statusLabel, timeOf, type CustomerSlot, type MenuItem, type Order } from './api'
 import { initCustomerAuth, type Session } from './auth'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -23,18 +23,32 @@ export default function CustomerPage() {
   const [view, setView] = useState<'menu' | 'cart'>('menu')
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [slots, setSlots] = useState<CustomerSlot[]>([])
+  const [accepting, setAccepting] = useState(true)
+  const [hours, setHours] = useState('')
+  const [pickup, setPickup] = useState<string | null>(null) // what the customer tapped
 
-  // One idempotency key per cart. A double tap or a retry after a network
-  // error reuses it, so the server creates the order at most once. Changing
-  // the cart means a different order, so the key is thrown away.
-  const idemKey = useRef<string | null>(null)
-  useEffect(() => {
-    idemKey.current = null
-  }, [cart, note])
+  // One submission attempt: the idempotency key together with the pickup time
+  // that was sent with it. If the answer is lost (network drop, server error)
+  // the customer taps again and we resend the SAME key and the SAME time, so
+  // the server returns the order it already created instead of making a second.
+  //
+  // It is cleared only by what the customer does (edit the cart or note, tap a
+  // slot) or when the server clearly says no. It is deliberately NOT cleared
+  // when the displayed slot changes by itself: the slot list refreshes every
+  // 20 s, and an order that just committed makes its own slot look fuller.
+  const [attempt, setAttempt] = useState<{ key: string; pickupAt: string } | null>(null)
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
     setMenu(items)
+  }, [])
+
+  const loadSlots = useCallback(async () => {
+    const r = await api.slots()
+    setSlots(r.slots)
+    setAccepting(r.accepting_orders)
+    setHours(`${minuteToClock(r.open_minute)}–${minuteToClock(r.close_minute)}`)
   }, [])
 
   const loadOrders = useCallback(async () => {
@@ -46,10 +60,10 @@ export default function CustomerPage() {
     initCustomerAuth()
       .then(async (s) => {
         setSession(s)
-        await Promise.all([loadMenu(), loadOrders()])
+        await Promise.all([loadMenu(), loadOrders(), loadSlots()])
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-  }, [loadMenu, loadOrders])
+  }, [loadMenu, loadOrders, loadSlots])
 
   // Poll order status while the customer waits. Simple and good enough for
   // Phase 0; the LINE push tells them when it is ready anyway.
@@ -62,10 +76,37 @@ export default function CustomerPage() {
     return () => clearInterval(t)
   }, [session, hasActive, loadOrders])
 
+  // Slots refresh while the customer is choosing, so "full" shows up before
+  // they tap confirm, not after.
+  useEffect(() => {
+    if (!session || view !== 'cart') return
+    loadSlots().catch(() => {})
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible') loadSlots().catch(() => {})
+    }, 20_000)
+    return () => clearInterval(t)
+  }, [session, view, loadSlots])
+
   const total = useMemo(() => cart.reduce((s, l) => s + l.item.price_satang * l.qty, 0), [cart])
   const count = cart.reduce((s, l) => s + l.qty, 0)
 
+  // How much kitchen effort this cart needs. A drink-only cart needs none, so
+  // it can take any slot, even a full one.
+  const cartLoad = cart.reduce((s, l) => s + l.item.prep_load * l.qty, 0)
+  const fits = (sl: CustomerSlot) => accepting && (cartLoad === 0 || sl.remaining >= cartLoad)
+
+  // The slot we will submit: the customer's tap if it still fits, otherwise
+  // the earliest slot that does. Derived on every render instead of copied
+  // into state, so it can never go stale when slots refresh.
+  const chosen = slots.find((sl) => sl.start === pickup && fits(sl)) ?? slots.find(fits)
+  const pickupChanged = pickup !== null && chosen !== undefined && chosen.start !== pickup
+
+  // What the confirm button will send: the pending attempt's time if there is
+  // one, else the slot we are showing as selected.
+  const submitAt = attempt?.pickupAt ?? chosen?.start
+
   function add(item: MenuItem, options: string[]) {
+    setAttempt(null) // a changed cart is a different order
     const key = lineKey(item.id, options)
     setCart((c) => {
       const found = c.find((l) => l.key === key)
@@ -75,30 +116,47 @@ export default function CustomerPage() {
   }
 
   function changeQty(key: string, delta: number) {
+    setAttempt(null)
     setCart((c) =>
       c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0),
     )
   }
 
   async function submit() {
+    if (!submitAt) return
+    const current = attempt ?? { key: crypto.randomUUID(), pickupAt: submitAt }
+    setAttempt(current)
     setError('')
     setSubmitting(true)
-    idemKey.current ??= crypto.randomUUID()
     try {
       await api.createOrder(
         cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })),
         note.trim(),
-        idemKey.current,
+        current.pickupAt,
+        current.key,
       )
+      setAttempt(null)
       setCart([])
       setNote('')
+      setPickup(null)
       setView('menu')
       window.scrollTo({ top: 0, behavior: 'smooth' })
       await Promise.all([loadOrders(), loadMenu()])
     } catch (e) {
-      // Keep the cart and the key: tapping again safely retries the same order.
-      setError(e instanceof Error ? e.message : String(e))
-      if (e instanceof ApiError && e.code === 'sold_out') loadMenu().catch(() => {})
+      // 4xx: the server answered and refused, so nothing was created and the
+      // next tap should start a fresh attempt. No answer, or a 5xx: the order
+      // may exist, so keep the attempt and tap again to find out safely.
+      const outcomeUnknown = !(e instanceof ApiError) || e.status >= 500
+      if (outcomeUnknown) {
+        setError('ส่งออเดอร์ไม่สำเร็จ ตรวจการเชื่อมต่อแล้วกดยืนยันอีกครั้งได้เลย ระบบจะไม่สั่งซ้ำ')
+        loadOrders().catch(() => {}) // if it did go through, show it at the top
+      } else {
+        setAttempt(null)
+        setError(e.message)
+        if (e.code === 'sold_out') loadMenu().catch(() => {})
+        // The slot filled up, passed, or the shop paused: show what is open now.
+        if (['slot_full', 'slot_unavailable', 'closed'].includes(e.code)) loadSlots().catch(() => {})
+      }
     } finally {
       setSubmitting(false)
     }
@@ -140,6 +198,7 @@ export default function CustomerPage() {
             <span className="order-no">#{o.order_no}</span>
             <span className="status-pill">{statusLabel[o.status]}</span>
           </div>
+          <div className="pickup-line">รับเวลา {clock(o.pickup_at)} น.</div>
           <ul className="order-items">
             {o.items.map((it, i) => (
               <li key={i}>
@@ -149,7 +208,9 @@ export default function CustomerPage() {
             ))}
           </ul>
           <div className="order-foot">
-            <span className="muted">สั่งเมื่อ {timeOf(o.created_at)} · จ่ายตอนรับ</span>
+            <span className="muted">
+              สั่งเมื่อ {timeOf(o.created_at)} · จ่ายตอนรับ
+            </span>
             <strong>{baht(o.total_satang)}</strong>
           </div>
           {(o.status === 'CONFIRMED' || o.status === 'PENDING_PAYMENT') && (
@@ -162,6 +223,7 @@ export default function CustomerPage() {
 
       {view === 'menu' ? (
         <>
+          {!accepting && <div className="paused">ร้านหยุดรับออเดอร์ชั่วคราว ขออภัยในความไม่สะดวก</div>}
           <h2>เมนู</h2>
           <div className="menu">
             {menu.map((m) => (
@@ -169,7 +231,13 @@ export default function CustomerPage() {
             ))}
           </div>
           {count > 0 && (
-            <button className="cart-bar" onClick={() => setView('cart')}>
+            <button
+              className="cart-bar"
+              onClick={() => {
+                setView('cart')
+                window.scrollTo({ top: 0 }) // start the cart at its top, not mid-menu
+              }}
+            >
               <span>ตะกร้า {count} รายการ</span>
               <strong>{baht(total)} →</strong>
             </button>
@@ -177,7 +245,13 @@ export default function CustomerPage() {
         </>
       ) : (
         <section className="cart">
-          <button className="link" onClick={() => setView('menu')}>
+          <button
+            className="link"
+            onClick={() => {
+              setView('menu')
+              window.scrollTo({ top: 0 })
+            }}
+          >
             ← เลือกเมนูเพิ่ม
           </button>
           <h2>ตะกร้า</h2>
@@ -197,12 +271,49 @@ export default function CustomerPage() {
               <div className="price">{baht(l.item.price_satang * l.qty)}</div>
             </div>
           ))}
+          <div className="pickup">
+            <h2>เวลารับอาหาร</h2>
+            {!accepting ? (
+              <div className="paused">ร้านหยุดรับออเดอร์ชั่วคราว</div>
+            ) : slots.length === 0 ? (
+              <div className="paused">วันนี้ไม่มีช่วงเวลารับแล้ว (ร้านเปิด {hours})</div>
+            ) : (
+              <>
+                <div className="slot-grid">
+                  {slots.map((sl) => {
+                    const ok = fits(sl)
+                    return (
+                      <button
+                        key={sl.start}
+                        className={`slot ${chosen?.start === sl.start ? 'on' : ''}`}
+                        disabled={!ok}
+                        onClick={() => {
+                          setAttempt(null) // the customer chose a different time on purpose
+                          setPickup(sl.start)
+                        }}
+                      >
+                        {clock(sl.start)}
+                        {!ok && <small>{sl.remaining === 0 ? 'เต็ม' : 'ที่ไม่พอ'}</small>}
+                      </button>
+                    )
+                  })}
+                </div>
+                {pickupChanged && chosen && (
+                  <p className="small warn-text">ช่วงที่เลือกไว้เต็มแล้ว ระบบเปลี่ยนเป็น {clock(chosen.start)} น.</p>
+                )}
+                {!chosen && !attempt && <p className="small warn-text">ช่วงเวลาที่เหลือไม่พอสำหรับออเดอร์ขนาดนี้ ลองลดจำนวนจาน</p>}
+              </>
+            )}
+          </div>
           <label className="note">
             หมายเหตุถึงร้าน
             <textarea
               value={note}
               maxLength={200}
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => {
+                setAttempt(null)
+                setNote(e.target.value)
+              }}
               placeholder="เช่น แยกถุง, มารับ 12:15"
             />
           </label>
@@ -211,8 +322,13 @@ export default function CustomerPage() {
             <strong>{baht(total)}</strong>
           </div>
           <p className="muted small">ชำระเงินตอนมารับอาหาร</p>
-          <button className="primary" disabled={submitting || cart.length === 0} onClick={submit}>
-            {submitting ? 'กำลังส่ง…' : 'ยืนยันสั่งอาหาร'}
+          {attempt && !submitting && (
+            <p className="small warn-text">
+              ออเดอร์ที่ส่งไปเมื่อสักครู่ยังไม่ทราบผล กดยืนยันอีกครั้งเพื่อตรวจสอบ ระบบจะไม่สั่งซ้ำ
+            </p>
+          )}
+          <button className="primary" disabled={submitting || cart.length === 0 || !submitAt} onClick={submit}>
+            {submitting ? 'กำลังส่ง…' : submitAt ? `ยืนยันสั่งอาหาร · รับ ${clock(submitAt)} น.` : 'เลือกเวลารับอาหาร'}
           </button>
         </section>
       )}

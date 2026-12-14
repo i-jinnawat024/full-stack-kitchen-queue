@@ -23,6 +23,28 @@ type SoldOutError struct{ ItemName string }
 
 func (e *SoldOutError) Error() string { return fmt.Sprintf("%s หมดแล้ว", e.ItemName) }
 
+// ClosedError: the shop switched orders off (the "pause" button).
+type ClosedError struct{}
+
+func (e *ClosedError) Error() string {
+	return "ร้านหยุดรับออเดอร์ชั่วคราว"
+}
+
+// SlotUnavailableError: the chosen time is not a slot customers may pick
+// (passed, too soon, or outside opening hours). The client should reload slots.
+type SlotUnavailableError struct{}
+
+func (e *SlotUnavailableError) Error() string {
+	return "เวลานี้เลือกไม่ได้แล้ว กรุณาเลือกเวลารับใหม่"
+}
+
+// SlotFullError: the kitchen has no room left in that slot.
+type SlotFullError struct{}
+
+func (e *SlotFullError) Error() string {
+	return "ช่วงเวลานี้เต็มแล้ว กรุณาเลือกเวลาอื่น"
+}
+
 const (
 	MaxLines     = 30
 	MaxQty       = 20
@@ -34,6 +56,7 @@ type MenuItem struct {
 	Name        string   `json:"name"`
 	PriceSatang int64    `json:"price_satang"` // money is always integer satang, never float
 	IsAvailable bool     `json:"is_available"`
+	PrepLoad    int      `json:"prep_load"` // kitchen load units per portion; 0 for drinks
 	DailyLimit  *int     `json:"daily_limit"`
 	SoldToday   int      `json:"sold_today"`
 	Remaining   *int     `json:"remaining"` // nil = unlimited
@@ -56,6 +79,7 @@ type Order struct {
 	Status      Status    `json:"status"`
 	TotalSatang int64     `json:"total_satang"`
 	Note        string    `json:"note"`
+	PickupAt    time.Time `json:"pickup_at"` // start of the pickup slot
 	Items       []Item    `json:"items"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -73,6 +97,7 @@ type CreateInput struct {
 	LineUserID     string
 	IdempotencyKey string
 	Note           string
+	PickupAt       time.Time
 	Lines          []CartLine
 }
 
