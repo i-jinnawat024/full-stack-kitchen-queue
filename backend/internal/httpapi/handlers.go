@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"lineorder/internal/order"
+	"lineorder/internal/promptpay"
 	"lineorder/internal/store"
 )
 
@@ -42,7 +43,32 @@ func (a *api) listSlots(w http.ResponseWriter, r *http.Request) {
 		"open_minute":      settings.OpenMinute,
 		"close_minute":     settings.CloseMinute,
 		"slots":            out,
+		"payment_methods":  a.paymentMethods(),
+		"pay_within_secs":  int(a.PayWithin.Seconds()),
 	})
+}
+
+// paymentMethods are the ways a customer may pay right now. PromptPay appears
+// only when the shop has configured an account to receive it.
+func (a *api) paymentMethods() []order.PaymentMethod {
+	if a.PromptPayID == "" {
+		return []order.PaymentMethod{order.PayAtPickup}
+	}
+	return []order.PaymentMethod{order.PayAtPickup, order.PayPromptPay}
+}
+
+// withQR fills in the PromptPay QR text for an order that is waiting for
+// payment. It is built per response, never stored, so a changed PROMPTPAY_ID
+// applies at once; and it is only for the customer's own screens.
+func (a *api) withQR(o order.Order) order.Order {
+	if o.Status == order.StatusPendingPayment && o.Payment == order.PayPromptPay && a.PromptPayID != "" {
+		if p, err := promptpay.Payload(a.PromptPayID, o.TotalSatang); err == nil {
+			o.PayQR = p
+		} else {
+			a.Log.Error("build promptpay payload", "order", o.ID, "err", err)
+		}
+	}
+	return o
 }
 
 func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string) {
@@ -57,12 +83,19 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 		Items    []order.CartLine `json:"items"`
 		Note     string           `json:"note"`
 		PickupAt time.Time        `json:"pickup_at"`
+		Payment  string           `json:"payment_method"` // "" = pay at pickup
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	method := order.PaymentMethod(body.Payment)
+	if method == order.PayPromptPay && a.PromptPayID == "" {
+		writeError(w, http.StatusBadRequest, "invalid", "ร้านยังไม่เปิดรับโอนพร้อมเพย์")
+		return
+	}
 	o, created, err := a.Orders.Create(r.Context(), order.CreateInput{
-		LineUserID: userID, IdempotencyKey: key, Note: body.Note, PickupAt: body.PickupAt, Lines: body.Items,
+		LineUserID: userID, IdempotencyKey: key, Note: body.Note, PickupAt: body.PickupAt,
+		Payment: method, PayWithin: a.PayWithin, Lines: body.Items,
 	})
 	if err != nil {
 		a.writeDomainError(w, r, err)
@@ -72,7 +105,7 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 	if created {
 		status = http.StatusCreated
 	}
-	writeJSON(w, status, o)
+	writeJSON(w, status, a.withQR(o))
 }
 
 func (a *api) myOrders(w http.ResponseWriter, r *http.Request, userID string) {
@@ -80,6 +113,9 @@ func (a *api) myOrders(w http.ResponseWriter, r *http.Request, userID string) {
 	if err != nil {
 		a.writeDomainError(w, r, err)
 		return
+	}
+	for i := range list {
+		list[i] = a.withQR(list[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"orders": orEmpty(list)})
 }
@@ -97,7 +133,7 @@ func (a *api) getOrder(w http.ResponseWriter, r *http.Request, userID string) {
 		a.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, o)
+	writeJSON(w, http.StatusOK, a.withQR(o))
 }
 
 func (a *api) cancelOrder(w http.ResponseWriter, r *http.Request, userID string) {

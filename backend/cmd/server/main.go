@@ -106,6 +106,8 @@ func run(log *slog.Logger) error {
 			AppCtx:            gctx,
 			Log:               log,
 			WebDir:            cfg.WebDir,
+			PromptPayID:       cfg.PromptPayID,
+			PayWithin:         cfg.PendingPaymentTTL,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -124,7 +126,7 @@ func run(log *slog.Logger) error {
 		w := &worker.WebhookWorker{Store: st, Replier: replier, LiffURL: liffURL, Workers: cfg.WebhookWorkers, Log: log}
 		return w.Run(gctx, webhookEvents)
 	})
-	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, cfg.PendingPaymentTTL, log) })
+	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

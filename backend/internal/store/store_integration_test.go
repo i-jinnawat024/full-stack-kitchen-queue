@@ -498,7 +498,7 @@ func TestPricesComeFromDatabaseAndOptionsAreChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.TotalSatang != 18000 || o.OrderNo != "001" || o.Status != order.InitialStatus {
+	if o.TotalSatang != 18000 || o.OrderNo != "001" || o.Status != order.InitialStatusFor(order.PayAtPickup) {
 		t.Fatalf("unexpected order %+v", o)
 	}
 	if !o.PickupAt.Equal(slotAt(s, 12, 0)) {

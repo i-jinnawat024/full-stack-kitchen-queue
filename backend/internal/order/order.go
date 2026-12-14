@@ -45,6 +45,18 @@ func (e *SlotFullError) Error() string {
 	return "ช่วงเวลานี้เต็มแล้ว กรุณาเลือกเวลาอื่น"
 }
 
+// MaxUnpaidOrders is how many PromptPay orders one customer may have waiting
+// for payment. Each holds dishes and kitchen time, so without a limit one
+// person could block a whole rush by ordering and never paying.
+const MaxUnpaidOrders = 2
+
+// TooManyUnpaidError: the customer already has MaxUnpaidOrders waiting.
+type TooManyUnpaidError struct{}
+
+func (e *TooManyUnpaidError) Error() string {
+	return "คุณมีออเดอร์ที่รอชำระเงินอยู่แล้ว กรุณาชำระหรือยกเลิกก่อนสั่งใหม่"
+}
+
 const (
 	MaxLines     = 30
 	MaxQty       = 20
@@ -73,16 +85,20 @@ type Item struct {
 }
 
 type Order struct {
-	ID          string    `json:"id"`
-	OrderNo     string    `json:"order_no"`
-	LineUserID  string    `json:"-"`
-	Status      Status    `json:"status"`
-	TotalSatang int64     `json:"total_satang"`
-	Note        string    `json:"note"`
-	PickupAt    time.Time `json:"pickup_at"` // start of the pickup slot
-	Items       []Item    `json:"items"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string        `json:"id"`
+	OrderNo     string        `json:"order_no"`
+	LineUserID  string        `json:"-"`
+	Status      Status        `json:"status"`
+	TotalSatang int64         `json:"total_satang"`
+	Note        string        `json:"note"`
+	PickupAt    time.Time     `json:"pickup_at"` // start of the pickup slot
+	Payment     PaymentMethod `json:"payment_method"`
+	PayBy       *time.Time    `json:"pay_by,omitempty"`  // PromptPay orders: expires if unpaid by then
+	PaidAt      *time.Time    `json:"paid_at,omitempty"` // when the shop confirmed the money
+	PayQR       string        `json:"pay_qr,omitempty"`  // PromptPay QR text; only while waiting for payment
+	Items       []Item        `json:"items"`
+	CreatedAt   time.Time     `json:"created_at"`
+	UpdatedAt   time.Time     `json:"updated_at"`
 }
 
 // CartLine is what the client sends. Note there is no price: prices always
@@ -98,6 +114,8 @@ type CreateInput struct {
 	IdempotencyKey string
 	Note           string
 	PickupAt       time.Time
+	Payment        PaymentMethod // empty means pay at pickup
+	PayWithin      time.Duration // how long a PromptPay order may wait for the transfer
 	Lines          []CartLine
 }
 

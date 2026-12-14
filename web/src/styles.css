@@ -509,6 +509,97 @@ h2 {
   background: var(--danger);
 }
 
+/* ---------- payment (PromptPay) ---------- */
+.pay-choice h2 {
+  margin: 16px 0 8px;
+}
+.pay-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.pay-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+  text-align: left;
+  white-space: normal;
+  padding: 10px 12px;
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-radius: var(--radius);
+}
+.pay-option small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.pay-option.on {
+  border-color: var(--brand);
+  background: #f0fbf4;
+}
+.pay-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0;
+  padding: 14px 10px;
+  background: #fff;
+  border: 1px dashed var(--brand);
+  border-radius: var(--radius);
+  text-align: center;
+}
+.pay-panel .qr {
+  line-height: 0;
+  padding: 6px;
+  background: #fff;
+}
+.pay-panel .qr svg {
+  max-width: 100%;
+  height: auto;
+}
+.pay-amount {
+  font-size: 26px;
+  font-weight: 700;
+}
+.countdown {
+  font-weight: 600;
+  color: var(--brand-dark);
+}
+.countdown.urgent {
+  color: var(--danger);
+}
+.ticket.unpaid {
+  border-left-color: var(--warn);
+  background: #fffbeb;
+}
+.pay-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin: 6px 0;
+  font-weight: 600;
+  color: #92400e;
+}
+
+.pending-strip {
+  margin: 0 0 16px;
+  padding: 10px 12px 12px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-radius: var(--radius);
+}
+.pending-strip h2 {
+  margin: 0 0 8px;
+}
+.pending-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
 /* ---------- responsive overrides: keep last so they win over the rules above ---------- */
 
 /* Phones: the kitchen header takes three rows (title+status, tabs, pause) and

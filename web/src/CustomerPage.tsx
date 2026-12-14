@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, ApiError, baht, clock, minuteToClock, statusLabel, timeOf, type CustomerSlot, type MenuItem, type Order } from './api'
+import { QRCodeSVG } from 'qrcode.react'
+import {
+  api,
+  ApiError,
+  baht,
+  clock,
+  minuteToClock,
+  statusLabel,
+  timeOf,
+  type CustomerSlot,
+  type MenuItem,
+  type Order,
+  type PaymentMethod,
+} from './api'
 import { initCustomerAuth, type Session } from './auth'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -27,6 +40,9 @@ export default function CustomerPage() {
   const [accepting, setAccepting] = useState(true)
   const [hours, setHours] = useState('')
   const [pickup, setPickup] = useState<string | null>(null) // what the customer tapped
+  const [methods, setMethods] = useState<PaymentMethod[]>(['cash']) // what the shop offers right now
+  const [payMins, setPayMins] = useState(15) // how long a PromptPay order waits for the transfer
+  const [method, setMethod] = useState<PaymentMethod>('cash') // what the customer tapped
 
   // One submission attempt: the idempotency key together with the pickup time
   // that was sent with it. If the answer is lost (network drop, server error)
@@ -37,7 +53,9 @@ export default function CustomerPage() {
   // slot) or when the server clearly says no. It is deliberately NOT cleared
   // when the displayed slot changes by itself: the slot list refreshes every
   // 20 s, and an order that just committed makes its own slot look fuller.
-  const [attempt, setAttempt] = useState<{ key: string; pickupAt: string } | null>(null)
+  // The payment method belongs to the attempt too: a different method is a
+  // different order, so choosing one clears the attempt.
+  const [attempt, setAttempt] = useState<{ key: string; pickupAt: string; payment: PaymentMethod } | null>(null)
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
@@ -49,6 +67,8 @@ export default function CustomerPage() {
     setSlots(r.slots)
     setAccepting(r.accepting_orders)
     setHours(`${minuteToClock(r.open_minute)}–${minuteToClock(r.close_minute)}`)
+    setMethods(r.payment_methods)
+    setPayMins(Math.max(1, Math.round(r.pay_within_secs / 60)))
   }, [])
 
   const loadOrders = useCallback(async () => {
@@ -104,6 +124,7 @@ export default function CustomerPage() {
   // What the confirm button will send: the pending attempt's time if there is
   // one, else the slot we are showing as selected.
   const submitAt = attempt?.pickupAt ?? chosen?.start
+  const payment: PaymentMethod = attempt?.payment ?? (methods.includes(method) ? method : 'cash')
 
   function add(item: MenuItem, options: string[]) {
     setAttempt(null) // a changed cart is a different order
@@ -124,7 +145,7 @@ export default function CustomerPage() {
 
   async function submit() {
     if (!submitAt) return
-    const current = attempt ?? { key: crypto.randomUUID(), pickupAt: submitAt }
+    const current = attempt ?? { key: crypto.randomUUID(), pickupAt: submitAt, payment }
     setAttempt(current)
     setError('')
     setSubmitting(true)
@@ -133,6 +154,7 @@ export default function CustomerPage() {
         cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })),
         note.trim(),
         current.pickupAt,
+        current.payment,
         current.key,
       )
       setAttempt(null)
@@ -207,16 +229,21 @@ export default function CustomerPage() {
               </li>
             ))}
           </ul>
+          {o.status === 'PENDING_PAYMENT' && o.payment_method === 'promptpay' && <PayPanel order={o} />}
           <div className="order-foot">
             <span className="muted">
-              สั่งเมื่อ {timeOf(o.created_at)} · จ่ายตอนรับ
+              สั่งเมื่อ {timeOf(o.created_at)} ·{' '}
+              {o.payment_method === 'promptpay' ? (o.paid_at ? 'โอนพร้อมเพย์แล้ว' : 'โอนพร้อมเพย์') : 'จ่ายตอนรับ'}
             </span>
             <strong>{baht(o.total_satang)}</strong>
           </div>
-          {(o.status === 'CONFIRMED' || o.status === 'PENDING_PAYMENT') && (
+          {(o.status === 'PENDING_PAYMENT' || (o.status === 'CONFIRMED' && o.payment_method === 'cash')) && (
             <button className="link danger" onClick={() => cancel(o)}>
               ยกเลิกออเดอร์
             </button>
+          )}
+          {o.status === 'CONFIRMED' && o.payment_method === 'promptpay' && (
+            <p className="muted small">ชำระเงินแล้ว หากต้องการยกเลิกหรือขอคืนเงิน กรุณาติดต่อร้าน</p>
           )}
         </section>
       ))}
@@ -321,14 +348,46 @@ export default function CustomerPage() {
             <span>รวม</span>
             <strong>{baht(total)}</strong>
           </div>
-          <p className="muted small">ชำระเงินตอนมารับอาหาร</p>
+          {methods.length > 1 ? (
+            <div className="pay-choice">
+              <h2>วิธีชำระเงิน</h2>
+              <div className="pay-options" role="radiogroup" aria-label="วิธีชำระเงิน">
+                {(
+                  [
+                    ['cash', 'จ่ายตอนรับ', 'ชำระที่ร้านตอนมารับอาหาร'],
+                    ['promptpay', 'โอนพร้อมเพย์', `สแกนจ่ายหลังกดสั่ง ภายใน ${payMins} นาที`],
+                  ] as const
+                ).map(([m, title, hint]) => (
+                  <button
+                    key={m}
+                    role="radio"
+                    aria-checked={payment === m}
+                    className={`pay-option ${payment === m ? 'on' : ''}`}
+                    onClick={() => {
+                      setAttempt(null) // a different way to pay is a different order
+                      setMethod(m)
+                    }}
+                  >
+                    <strong>{title}</strong>
+                    <small>{hint}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="muted small">ชำระเงินตอนมารับอาหาร</p>
+          )}
           {attempt && !submitting && (
             <p className="small warn-text">
               ออเดอร์ที่ส่งไปเมื่อสักครู่ยังไม่ทราบผล กดยืนยันอีกครั้งเพื่อตรวจสอบ ระบบจะไม่สั่งซ้ำ
             </p>
           )}
           <button className="primary" disabled={submitting || cart.length === 0 || !submitAt} onClick={submit}>
-            {submitting ? 'กำลังส่ง…' : submitAt ? `ยืนยันสั่งอาหาร · รับ ${clock(submitAt)} น.` : 'เลือกเวลารับอาหาร'}
+            {submitting
+              ? 'กำลังส่ง…'
+              : submitAt
+                ? `${payment === 'promptpay' ? 'สั่งและไปชำระเงิน' : 'ยืนยันสั่งอาหาร'} · รับ ${clock(submitAt)} น.`
+                : 'เลือกเวลารับอาหาร'}
           </button>
         </section>
       )}
@@ -379,6 +438,39 @@ function MenuCard({
       >
         {soldOut ? 'หมด' : inCart > 0 ? `+ เพิ่ม (มี ${inCart})` : '+ เพิ่ม'}
       </button>
+    </div>
+  )
+}
+
+/** The QR and countdown for a PromptPay order that is waiting for the transfer. */
+function PayPanel({ order }: { order: Order }) {
+  const deadline = order.pay_by ? new Date(order.pay_by).getTime() : 0
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const left = Math.max(0, Math.floor((deadline - now) / 1000))
+  const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
+
+  return (
+    <div className="pay-panel">
+      {order.pay_qr ? (
+        <div className="qr">
+          <QRCodeSVG value={order.pay_qr} size={208} marginSize={2} />
+        </div>
+      ) : (
+        <p className="muted small">ไม่พบ QR กรุณาติดต่อร้าน</p>
+      )}
+      <div className="pay-amount">{baht(order.total_satang)}</div>
+      <p className="small muted">
+        สแกนด้วยแอปธนาคาร (หรือแคปหน้าจอแล้วเลือกรูปในแอป) ยอดจะถูกกรอกให้ครบ
+        <br />
+        จ่ายแล้วรอสักครู่ ร้านจะยืนยันและหน้านี้จะอัปเดตเอง
+      </p>
+      <div className={`countdown ${left <= 60 ? 'urgent' : ''}`}>
+        {left > 0 ? `ชำระภายใน ${mmss} นาที` : 'หมดเวลาแล้ว กำลังตรวจสอบ…'}
+      </div>
     </div>
   )
 }
