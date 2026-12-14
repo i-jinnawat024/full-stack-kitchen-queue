@@ -4,7 +4,6 @@ package service
 
 import (
 	"context"
-	"time"
 
 	"lineorder/internal/order"
 	"lineorder/internal/realtime"
@@ -51,11 +50,13 @@ func (s *Orders) UpdateSettings(ctx context.Context, p store.SettingsPatch) (ord
 	return st, err
 }
 
-// ExpireStale moves unpaid orders older than ttl to EXPIRED and returns how
-// many it changed. Another request may change an order between the list and
-// the update; that one fails with ErrInvalidTransition and is skipped.
-func (s *Orders) ExpireStale(ctx context.Context, ttl time.Duration) (int, error) {
-	ids, err := s.store.StalePendingOrderIDs(ctx, ttl)
+// ExpireStale moves unpaid orders past their deadline to EXPIRED (which gives
+// their dishes and pickup slot back) and returns how many it changed. Another
+// request may change an order between the list and the update, for example
+// the shop confirming payment at the last second; that one fails with
+// ErrInvalidTransition and is skipped.
+func (s *Orders) ExpireStale(ctx context.Context) (int, error) {
+	ids, err := s.store.StalePendingOrderIDs(ctx)
 	if err != nil {
 		return 0, err
 	}

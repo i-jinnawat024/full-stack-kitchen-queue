@@ -4,7 +4,7 @@ import { api, ApiError, baht, clock, minuteToClock, timeOf, type MenuItem, type 
 type Tab = 'orders' | 'slots' | 'menu'
 
 const COLUMNS: { title: string; statuses: Status[] }[] = [
-  { title: 'ใหม่', statuses: ['PENDING_PAYMENT', 'CONFIRMED'] },
+  { title: 'ใหม่', statuses: ['CONFIRMED'] },
   { title: 'กำลังทำ', statuses: ['PREPARING'] },
   { title: 'พร้อมรับ', statuses: ['READY'] },
 ]
@@ -111,6 +111,8 @@ export default function ShopPage() {
   async function move(o: Order, to: Status) {
     if (busy.current.has(o.id)) return // ignore double taps on a busy card
     if (to === 'CANCELLED' && !confirm(`ยกเลิกออเดอร์ #${o.order_no}? ลูกค้าจะได้รับแจ้งทาง LINE`)) return
+    // From here the kitchen starts cooking, so make sure the money is really in.
+    if (o.status === 'PENDING_PAYMENT' && to === 'CONFIRMED' && !confirm(`ได้รับเงิน ${baht(o.total_satang)} ของออเดอร์ #${o.order_no} แล้วใช่ไหม?`)) return
     busy.current.add(o.id)
     try {
       await api.shopSetStatus(o.id, to)
@@ -180,21 +182,39 @@ export default function ShopPage() {
       )}
 
       {tab === 'orders' ? (
-        <div className="board">
-          {COLUMNS.map((col) => {
-            const list = orders.filter((o) => col.statuses.includes(o.status))
-            return (
-              <section key={col.title} className="column">
-                <h2>
-                  {col.title} <span className="muted">{list.length}</span>
-                </h2>
-                {list.map((o) => (
-                  <TicketCard key={o.id} order={o} now={now} onMove={move} />
-                ))}
-              </section>
-            )
-          })}
-        </div>
+        <>
+          {/* Orders paid by PromptPay wait here until the shop sees the money.
+              They cannot be started, so they never mix with the cooking board. */}
+          {orders.some((o) => o.status === 'PENDING_PAYMENT') && (
+            <section className="pending-strip">
+              <h2>
+                รอรับเงิน <span className="muted">{orders.filter((o) => o.status === 'PENDING_PAYMENT').length}</span>
+              </h2>
+              <div className="pending-grid">
+                {orders
+                  .filter((o) => o.status === 'PENDING_PAYMENT')
+                  .map((o) => (
+                    <TicketCard key={o.id} order={o} now={now} onMove={move} />
+                  ))}
+              </div>
+            </section>
+          )}
+          <div className="board">
+            {COLUMNS.map((col) => {
+              const list = orders.filter((o) => col.statuses.includes(o.status))
+              return (
+                <section key={col.title} className="column">
+                  <h2>
+                    {col.title} <span className="muted">{list.length}</span>
+                  </h2>
+                  {list.map((o) => (
+                    <TicketCard key={o.id} order={o} now={now} onMove={move} />
+                  ))}
+                </section>
+              )
+            })}
+          </div>
+        </>
       ) : tab === 'slots' ? (
         settings && <SlotsPanel settings={settings} slots={slots} now={now} onCapacity={(n) => changeSettings({ slot_capacity: n })} />
       ) : (
@@ -224,8 +244,10 @@ function TicketCard({ order: o, now, onMove }: { order: Order; now: number; onMo
   const until = Math.round((new Date(o.pickup_at).getTime() - now) / 60_000)
   const late = until < 0 && o.status !== 'READY'
   const next = NEXT[o.status]
+  const unpaid = o.status === 'PENDING_PAYMENT'
+  const payLeft = o.pay_by ? Math.ceil((new Date(o.pay_by).getTime() - now) / 60_000) : 0
   return (
-    <article className={`ticket status-${o.status} ${late ? 'late' : ''}`}>
+    <article className={`ticket status-${o.status} ${late ? 'late' : ''} ${unpaid ? 'unpaid' : ''}`}>
       <div className="order-head">
         <span className="order-no">#{o.order_no}</span>
         <span className="pickup-badge">รับ {clock(o.pickup_at)}</span>
@@ -242,6 +264,14 @@ function TicketCard({ order: o, now, onMove }: { order: Order; now: number; onMo
         ))}
       </ul>
       {o.note && <div className="ticket-note">📝 {o.note}</div>}
+      {unpaid && (
+        <div className="pay-line">
+          <span>โอนพร้อมเพย์ {baht(o.total_satang)}</span>
+          <span className={payLeft <= 2 ? 'danger-text' : ''}>
+            {payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาแล้ว'}
+          </span>
+        </div>
+      )}
       <div className="order-foot">
         <span>{baht(o.total_satang)}</span>
         {o.status !== 'READY' && (
@@ -253,6 +283,11 @@ function TicketCard({ order: o, now, onMove }: { order: Order; now: number; onMo
       {next && (
         <button className="primary big" onClick={() => onMove(o, next.to)}>
           {next.label}
+        </button>
+      )}
+      {unpaid && (
+        <button className="primary big" onClick={() => onMove(o, 'CONFIRMED')}>
+          ได้รับเงินแล้ว
         </button>
       )}
     </article>

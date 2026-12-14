@@ -39,11 +39,48 @@ func TestTerminalStatusesHaveNoWayOut(t *testing.T) {
 }
 
 func TestCustomerMayCancel(t *testing.T) {
-	if !CustomerMayCancel(StatusConfirmed) {
-		t.Error("customer should cancel a confirmed order")
+	cases := []struct {
+		from   Status
+		method PaymentMethod
+		want   bool
+		why    string
+	}{
+		{StatusConfirmed, PayAtPickup, true, "an order paid at pickup can be cancelled before cooking"},
+		{StatusPendingPayment, PayPromptPay, true, "an unpaid transfer order can always be cancelled"},
+		{StatusConfirmed, PayPromptPay, false, "the money is already with the shop, so the shop must refund"},
+		{StatusPreparing, PayAtPickup, false, "not once the kitchen started"},
+		{StatusReady, PayAtPickup, false, "not once it is ready"},
 	}
-	if CustomerMayCancel(StatusPreparing) {
-		t.Error("customer must not cancel once the kitchen started")
+	for _, c := range cases {
+		if got := CustomerMayCancel(c.from, c.method); got != c.want {
+			t.Errorf("%s/%s = %v, want %v: %s", c.from, c.method, got, c.want, c.why)
+		}
+	}
+}
+
+func TestInitialStatusFor(t *testing.T) {
+	if got := InitialStatusFor(PayAtPickup); got != StatusConfirmed {
+		t.Errorf("pay at pickup starts %s, want CONFIRMED", got)
+	}
+	if got := InitialStatusFor(PayPromptPay); got != StatusPendingPayment {
+		t.Errorf("PromptPay starts %s, want PENDING_PAYMENT", got)
+	}
+	if InitialStatusFor("") != StatusConfirmed {
+		t.Error("an unset method must behave like pay at pickup")
+	}
+}
+
+func TestPaymentNotifications(t *testing.T) {
+	shop, system, customer := Actor{Kind: ActorShop}, Actor{Kind: ActorSystem}, Actor{Kind: ActorCustomer}
+	if NotificationFor(StatusConfirmed, "007", shop) == "" {
+		t.Error("the customer should be told the shop received the money")
+	}
+	if NotificationFor(StatusExpired, "007", system) == "" {
+		t.Error("the customer should be told the order expired")
+	}
+	// A customer's own cancel needs no message, they just did it.
+	if m := NotificationFor(StatusCancelled, "007", customer); m != "" {
+		t.Errorf("unexpected message for a self-cancel: %q", m)
 	}
 }
 

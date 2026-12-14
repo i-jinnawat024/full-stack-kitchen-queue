@@ -27,6 +27,8 @@ export interface OrderItem {
   options: string[]
 }
 
+export type PaymentMethod = 'cash' | 'promptpay'
+
 export interface Order {
   id: string
   order_no: string
@@ -34,6 +36,10 @@ export interface Order {
   total_satang: number
   note: string
   pickup_at: string
+  payment_method: PaymentMethod
+  pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
+  paid_at?: string
+  pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   items: OrderItem[]
   created_at: string
   updated_at: string
@@ -117,15 +123,25 @@ async function request<T>(
 export const api = {
   menu: () => request<{ items: MenuItem[] }>('GET', '/api/menu'),
   slots: () =>
-    request<{ accepting_orders: boolean; open_minute: number; close_minute: number; slots: CustomerSlot[] }>(
-      'GET',
-      '/api/slots',
-    ),
-  createOrder: (items: CartLine[], note: string, pickupAt: string, idempotencyKey: string) =>
+    request<{
+      accepting_orders: boolean
+      open_minute: number
+      close_minute: number
+      slots: CustomerSlot[]
+      payment_methods: PaymentMethod[]
+      pay_within_secs: number
+    }>('GET', '/api/slots'),
+  createOrder: (
+    items: CartLine[],
+    note: string,
+    pickupAt: string,
+    payment: PaymentMethod,
+    idempotencyKey: string,
+  ) =>
     request<Order>(
       'POST',
       '/api/orders',
-      { items, note, pickup_at: pickupAt },
+      { items, note, pickup_at: pickupAt, payment_method: payment },
       { 'Idempotency-Key': idempotencyKey },
     ),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),

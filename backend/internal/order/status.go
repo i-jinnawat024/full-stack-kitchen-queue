@@ -15,10 +15,25 @@ const (
 	StatusExpired        Status = "EXPIRED"
 )
 
-// InitialStatus is where a new order starts. Phase 0 is "pay at pickup", so
-// orders are confirmed straight away. In Phase 2 (prepay with PromptPay) this
-// becomes StatusPendingPayment and the expirer worker starts doing real work.
-const InitialStatus = StatusConfirmed
+// PaymentMethod is how the customer chose to pay.
+type PaymentMethod string
+
+const (
+	PayAtPickup  PaymentMethod = "cash"      // pay at the counter; the order is confirmed at once
+	PayPromptPay PaymentMethod = "promptpay" // transfer by QR first; the shop confirms the money arrived
+)
+
+func (m PaymentMethod) Valid() bool { return m == PayAtPickup || m == PayPromptPay }
+
+// InitialStatusFor is where a new order starts. Paying at pickup needs no
+// waiting. A PromptPay order waits in PENDING_PAYMENT, holding its dishes and
+// pickup slot, until the shop confirms the transfer or the expirer gives up.
+func InitialStatusFor(m PaymentMethod) Status {
+	if m == PayPromptPay {
+		return StatusPendingPayment
+	}
+	return StatusConfirmed
+}
 
 // ActiveStatuses are the ones the kitchen board shows.
 var ActiveStatuses = []Status{StatusPendingPayment, StatusConfirmed, StatusPreparing, StatusReady}
@@ -55,9 +70,18 @@ func (s Status) ReleasesStock() bool {
 	return s == StatusCancelled || s == StatusExpired
 }
 
-// CustomerMayCancel: customers can cancel only before the kitchen starts.
-func CustomerMayCancel(from Status) bool {
-	return from == StatusPendingPayment || from == StatusConfirmed
+// CustomerMayCancel: customers can cancel only before the kitchen starts, and
+// never an order they already paid for by transfer. Cancelling would drop the
+// order while the shop still holds the money, so that needs the shop to cancel
+// it and refund by hand. An unpaid order can always be cancelled.
+func CustomerMayCancel(from Status, m PaymentMethod) bool {
+	switch from {
+	case StatusPendingPayment:
+		return true
+	case StatusConfirmed:
+		return m != PayPromptPay
+	}
+	return false
 }
 
 type ActorKind string
@@ -78,6 +102,12 @@ type Actor struct {
 // order enters status `to`, or "" when nothing should be sent.
 func NotificationFor(to Status, orderNo string, actor Actor) string {
 	switch {
+	case to == StatusConfirmed && actor.Kind == ActorShop:
+		// CONFIRMED is only reachable from PENDING_PAYMENT through the shop
+		// (pay-at-pickup orders start there), so this means "money received".
+		return "ร้านได้รับเงินออเดอร์ #" + orderNo + " แล้วครับ กำลังเตรียมอาหาร 🙏"
+	case to == StatusExpired:
+		return "ออเดอร์ #" + orderNo + " หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้วโปรดแจ้งร้าน"
 	case to == StatusReady:
 		return "ออเดอร์ #" + orderNo + " พร้อมรับแล้ว มารับได้เลยครับ 🍽️"
 	case to == StatusCancelled && actor.Kind == ActorShop:

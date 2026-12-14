@@ -28,6 +28,9 @@ type Deps struct {
 	AppCtx            context.Context // cancelled on shutdown; ends SSE streams
 	Log               *slog.Logger
 	WebDir            string // built frontend to serve; empty in dev (Vite serves it)
+
+	PromptPayID string        // empty: PromptPay is off
+	PayWithin   time.Duration // deadline for a PromptPay transfer
 }
 
 type api struct {
