@@ -3,8 +3,10 @@ package httpapi
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"lineorder/internal/order"
+	"lineorder/internal/store"
 )
 
 // ---- customer ----
@@ -18,6 +20,31 @@ func (a *api) listMenu(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(items)})
 }
 
+// listSlots tells customers which pickup times they can choose. Capacity and
+// exact load stay private; customers only see how many load units are left.
+func (a *api) listSlots(w http.ResponseWriter, r *http.Request) {
+	settings, slots, err := a.Store.ListSlots(r.Context(), false)
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	type customerSlot struct {
+		Start     time.Time `json:"start"`
+		Remaining int       `json:"remaining"`
+		Available bool      `json:"available"`
+	}
+	out := make([]customerSlot, len(slots))
+	for i, sl := range slots {
+		out[i] = customerSlot{sl.Start, sl.Remaining, sl.Available}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accepting_orders": settings.AcceptingOrders,
+		"open_minute":      settings.OpenMinute,
+		"close_minute":     settings.CloseMinute,
+		"slots":            out,
+	})
+}
+
 func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string) {
 	// The client makes a fresh key per cart. Sending the same key again
 	// (double tap, retry after a timeout) returns the first order.
@@ -27,14 +54,15 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 		return
 	}
 	var body struct {
-		Items []order.CartLine `json:"items"`
-		Note  string           `json:"note"`
+		Items    []order.CartLine `json:"items"`
+		Note     string           `json:"note"`
+		PickupAt time.Time        `json:"pickup_at"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	o, created, err := a.Orders.Create(r.Context(), order.CreateInput{
-		LineUserID: userID, IdempotencyKey: key, Note: body.Note, Lines: body.Items,
+		LineUserID: userID, IdempotencyKey: key, Note: body.Note, PickupAt: body.PickupAt, Lines: body.Items,
 	})
 	if err != nil {
 		a.writeDomainError(w, r, err)
@@ -147,4 +175,35 @@ func (a *api) shopUpdateMenu(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
+}
+
+func (a *api) shopSettings(w http.ResponseWriter, r *http.Request) {
+	settings, slots, err := a.Store.ListSlots(r.Context(), true)
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "slots": orEmpty(slots)})
+}
+
+func (a *api) shopUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AcceptingOrders *bool `json:"accepting_orders"`
+		SlotCapacity    *int  `json:"slot_capacity"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.AcceptingOrders == nil && body.SlotCapacity == nil {
+		writeError(w, http.StatusBadRequest, "invalid", "nothing to change")
+		return
+	}
+	settings, err := a.Orders.UpdateSettings(r.Context(), store.SettingsPatch{
+		AcceptingOrders: body.AcceptingOrders, SlotCapacity: body.SlotCapacity,
+	})
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
 }

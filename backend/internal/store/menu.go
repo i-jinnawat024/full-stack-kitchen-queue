@@ -10,14 +10,14 @@ import (
 )
 
 const menuSelect = `
-SELECT m.id, m.name, m.price_satang, m.is_available, m.daily_limit, m.options,
+SELECT m.id, m.name, m.price_satang, m.is_available, m.prep_load, m.daily_limit, m.options,
        m.sort_order, COALESCE(d.sold, 0)
 FROM menu_items m
 LEFT JOIN menu_daily_sales d ON d.menu_item_id = m.id AND d.sale_date = $1::date`
 
 func scanMenuItem(row pgx.CollectableRow) (order.MenuItem, error) {
 	var m order.MenuItem
-	err := row.Scan(&m.ID, &m.Name, &m.PriceSatang, &m.IsAvailable, &m.DailyLimit,
+	err := row.Scan(&m.ID, &m.Name, &m.PriceSatang, &m.IsAvailable, &m.PrepLoad, &m.DailyLimit,
 		&m.Options, &m.SortOrder, &m.SoldToday)
 	if m.DailyLimit != nil {
 		r := max(*m.DailyLimit-m.SoldToday, 0)
