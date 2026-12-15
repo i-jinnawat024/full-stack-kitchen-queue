@@ -47,6 +47,14 @@ groups:
         annotations:
           summary: LINE webhook queue is nearly full; the next events will be refused with 503.
 
+      - alert: BackupStale
+        # Exists only when the backup container is deployed (BACKUP_STATUS_FILE).
+        # The timestamp moves only after a dump was written, read back and copied off-site.
+        expr: time() - backup_last_success_timestamp_seconds > 93600
+        for: 10m
+        annotations:
+          summary: No successful database backup in over 26 hours (or none ever). Check `docker compose logs backup`.
+
       - alert: DatabaseSnapshotFailing
         expr: ops_snapshot_up == 0
         for: 5m

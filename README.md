@@ -198,19 +198,33 @@ LOAD_POOL=10 CUSTOMERS=9000 DURATION=2m make loadtest   # ลองขนาด 
 
 ## Deploy (Phase 4)
 
-เครื่องเดียว ใช้ `deploy/prod/docker-compose.yml`: Postgres + app (Go server พร้อมเว็บที่ build แล้วอยู่ใน image เดียว) + Caddy (HTTPS อัตโนมัติ จำเป็นสำหรับ LIFF และ webhook ของ LINE) + Prometheus มีแต่ Caddy ที่เปิดพอร์ต (80/443)
+เครื่องเดียว ใช้ `deploy/prod/docker-compose.yml`: Postgres + app (Go server พร้อมเว็บที่ build แล้วอยู่ใน image เดียว) + Caddy (HTTPS อัตโนมัติ จำเป็นสำหรับ LIFF และ webhook ของ LINE) + Prometheus + backup มีแต่ Caddy ที่เปิดพอร์ต (80/443)
+
+**เซิร์ฟเวอร์ไม่ compile อะไรเลย**: CI (`.github/workflows/publish.yml`) build image บน runner ที่แรมพอแล้ว push ไป GitHub Container Registry เซิร์ฟเวอร์แค่ดึงมารัน เพราะการ compile Anthropic SDK ถูกฆ่าด้วย out-of-memory ใน Docker VM 1.9 GB ของผม (ลอง `-p 1`, `GOGC` แล้วก็ไม่พอ) เซิร์ฟเวอร์เล็กจะเจอปัญหาเดียวกัน
 
 ```bash
-cp deploy/prod/env.example deploy/prod/.env      # กรอกค่า (DOMAIN ต้องชี้ DNS มาที่เครื่องนี้แล้ว)
-docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up -d --build
+cd deploy/prod && cp env.example .env           # กรอกค่า (DOMAIN ต้องชี้ DNS มาที่เครื่องนี้แล้ว)
+./deploy.sh ghcr.io/<owner>/<repo>:<sha>        # ทุกครั้งที่ออกเวอร์ชัน
+./deploy.sh --rollback                          # ย้อนกลับไปเวอร์ชันก่อนหน้า
 ```
 
-จากนั้นตั้ง LIFF Endpoint URL เป็น `https://<DOMAIN>/` และ Webhook URL ของ Messaging API เป็น `https://<DOMAIN>/webhook/line` (ดู "ต่อ LINE จริง")
+`deploy.sh` ตรวจ `.env` → backup ฐานข้อมูลก่อน (ไม่ผ่านก็ไม่ deploy) → pull image (pull ล้มเหลวไม่แตะของที่รันอยู่) → restart เฉพาะ app → รอ health check 90 วินาที **ถ้าเวอร์ชันใหม่ไม่ขึ้น มันเริ่ม image เดิมกลับเอง** (ทดสอบกับ image ที่ตั้งใจทำให้พังแล้ว) ขั้นตอนครบ รวมการตั้ง LIFF Endpoint URL / webhook URL อยู่ใน [deploy/prod/README.md](deploy/prod/README.md)
 
-- image เป็น distroless (ไม่มี shell) healthcheck คือ `server healthcheck` ที่เช็คตัวเอง ผ่าน `/healthz` ซึ่ง ping ฐานข้อมูล; ทดสอบ stack ทั้งชุดในเครื่องแล้ว (HTTPS ผ่าน Caddy, หน้าเว็บ, API, SSE ของจอครัวไม่ถูก buffer, `/metrics` ไม่หลุดออกพอร์ตสาธารณะ, Prometheus scrape ได้) โดยใช้ binary ที่ compile บนเครื่องแทนขั้น build ใน Docker เพราะเหตุผลด้านล่าง
-- **`docker build` ต้องใช้แรมเยอะ**: การ compile Anthropic SDK ถูกฆ่าด้วย out-of-memory ใน Docker VM ขนาด 1.9 GB ของผม (ลอง `-p 1`, `GOGC` แล้วก็ยังไม่พอ) จึงต้องให้ Docker Desktop 4 GB ขึ้นไป หรือ build ที่อื่น (CI) แล้วตั้ง `APP_IMAGE` ให้เซิร์ฟเวอร์ดึง image ไปรันโดยไม่ต้อง build เอง ขั้น `docker build` ใน Dockerfile ตัวจริง (ขั้น web ผ่านแล้ว) ยังไม่เคยรันจนจบ จึงยังไม่ได้พิสูจน์บนเครื่องนี้ ให้ดูผลที่ job `image` ของ CI
+**Backup** (Phase 4b): container `backup` รัน `pg_dump` วันละครั้ง (03:00 เวลาไทย) เก็บ 14 วันบนเครื่อง และคัดลอกไปที่ bucket นอกเครื่อง (S3 / Cloudflare R2 / B2 ผ่าน rclone, ตั้งใน `.env`)
+
+- ทุกไฟล์ถูก **อ่านกลับ** (`pg_restore --list`) ก่อนนับว่าเป็น backup: ไฟล์ที่เขียนไม่จบหรือเสียจะไม่ถูกนับ
+- ถ้าขั้นใดล้ม (dump, อ่านกลับ, ส่งออกนอกเครื่อง) จะลองใหม่ และเวลา "สำเร็จล่าสุด" ไม่ขยับ; metric `backup_last_success_timestamp_seconds` กับ alert `BackupStale` (เกิน 26 ชั่วโมง) ดูจากตรงนี้
+- การ restore สร้างฐานข้อมูลใหม่แล้วค่อยสลับชื่อ ไม่ทับของเดิม และ **ทดสอบแล้วจริง**: ลบตารางทิ้ง → restore → ข้อมูลกลับมาครบ (ขั้นตอนใน [deploy/prod/README.md](deploy/prod/README.md))
+- ถ้าไม่ตั้ง bucket ปลายทาง backup ยังเกิดขึ้นแต่อยู่ดิสก์เดียวกับฐานข้อมูล ซึ่งหายไปพร้อมเครื่อง และ alert จะไม่เตือนเรื่องนี้ ต้องตั้ง `BACKUP_REMOTE` เอง
+- ยังไม่ได้ลองกับ bucket จริง (ทดสอบการคัดลอกกับ rclone remote แบบโฟลเดอร์ในเครื่อง และกรณี remote ใช้ไม่ได้) และการ restore เป็น "ถึงเวลาของ backup ล่าสุด" เท่านั้น ไม่มี point-in-time recovery
+
+**Migration ไปข้างหน้าอย่างเดียว**: การย้อน image ไม่ย้อน migration จึงควรเขียน migration ให้เวอร์ชันเก่าอยู่ได้ (เพิ่มก่อน ลบในรุ่นถัดไป) หรือ restore backup ก่อน deploy
+
+- image เป็น distroless (ไม่มี shell) healthcheck คือ `server healthcheck` ที่เช็คตัวเองผ่าน `/healthz` ซึ่ง ping ฐานข้อมูล
+- ทดสอบ stack ทั้งชุดในเครื่องแล้ว (HTTPS ผ่าน Caddy, หน้าเว็บ, API, SSE ของจอครัวไม่ถูก buffer, `/metrics` ไม่หลุดออกพอร์ตสาธารณะ, Prometheus scrape ได้) และ `deploy.sh` กับ registry ในเครื่อง: deploy ครั้งแรก, อัปเกรด, เวอร์ชันพังแล้วย้อนเอง, `--rollback` แต่ใช้ binary ที่ compile บนเครื่องแทน image จาก CI
+- log ของ container ถูกจำกัด 5 × 10 MB ต่อ container ไม่ให้เต็มดิสก์
 - `.github/workflows/ci.yml` รัน gofmt, vet, test พร้อม Postgres และ race detector, ตรวจเว็บ (tsc, lint, build) และ build image
-- **ยังไม่มี**: backup ฐานข้อมูล (อย่างน้อย `pg_dump` ตามเวลา), log ที่ส่งออกนอกเครื่อง, การ deploy โดยไม่มี downtime, Alertmanager
+- **ยังไม่มี**: deploy โดยไม่มี downtime (app หยุดไม่กี่วินาทีต่อรุ่น), Alertmanager (alert เห็นได้แค่ที่ Prometheus ยังไม่มีอะไรส่งเข้ามือถือ), log ที่ส่งออกนอกเครื่อง, workflow `publish.yml` ยังไม่เคยรันจริง (จะรันครั้งแรกเมื่อ merge เข้า `main`)
 
 ## ต่อ LINE จริง
 
@@ -278,4 +292,4 @@ docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up 
 - [x] **Phase 2**: PromptPay QR (ลูกค้าเลือกโอนหรือจ่ายตอนรับ, ร้านกดยืนยันรับเงิน, expirer คืนของเมื่อหมดเวลา)
 - [ ] **Phase 2b**: ตรวจสลิปอัตโนมัติ (ผู้ให้บริการตรวจสลิปของธนาคาร) แทนที่ร้านกดเอง
 - [x] **Phase 3**: สั่งด้วยข้อความในแชท ผ่าน LLM (structured output → ตะกร้า → ลูกค้ากดยืนยัน) + eval set (ยังไม่ได้รัน eval กับโมเดลจริง)
-- [x] **Phase 4**: load test (k6), observability (Prometheus), deploy (Docker + Caddy + CI) พร้อมข้อจำกัดที่บันทึกไว้ในหัวข้อ Deploy
+- [x] **Phase 4**: load test (k6), observability (Prometheus), deploy (Docker + Caddy + CI), backup + rollback

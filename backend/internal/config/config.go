@@ -40,6 +40,10 @@ type Config struct {
 	// reverse proxy never exposes it. Empty turns metrics off.
 	MetricsAddr string
 
+	// BackupStatusFile is touched by the backup container after each good
+	// backup; the app exports its age. Empty = no backup metric.
+	BackupStatusFile string
+
 	Location          *time.Location
 	PendingPaymentTTL time.Duration // how long a PromptPay order may wait for the transfer
 	NotifyWorkers     int
@@ -60,6 +64,7 @@ func Load() (Config, error) {
 		LiffID:                 env("LIFF_ID", ""),
 		PromptPayID:            env("PROMPTPAY_ID", ""),
 		MetricsAddr:            env("METRICS_ADDR", "127.0.0.1:9090"),
+		BackupStatusFile:       env("BACKUP_STATUS_FILE", ""),
 		AnthropicAPIKey:        env("ANTHROPIC_API_KEY", ""),
 		AnthropicModel:         env("ANTHROPIC_MODEL", "claude-opus-5-5"),
 		PendingPaymentTTL:      envDuration("PENDING_PAYMENT_TTL", 15*time.Minute),

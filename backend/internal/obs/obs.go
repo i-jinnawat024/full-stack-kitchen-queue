@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -168,6 +169,26 @@ func (m *Metrics) RegisterPool(stat func() *pgxpool.Stat) {
 		c("db_pool_empty_acquires_total", "Acquires that had to wait because every connection was busy.", func(s *pgxpool.Stat) float64 { return float64(s.EmptyAcquireCount()) }),
 		c("db_pool_acquire_wait_seconds_total", "Total time spent waiting for a connection.", func(s *pgxpool.Stat) float64 { return s.AcquireDuration().Seconds() }),
 	)
+}
+
+// RegisterBackup exports when the last backup finished. The backup container
+// touches statusFile only after a backup was written, read back and (if
+// configured) copied off the machine, so this timestamp stops moving when any
+// of that breaks. A missing file reads as 0 (never backed up).
+func (m *Metrics) RegisterBackup(statusFile string) {
+	if m == nil || statusFile == "" {
+		return
+	}
+	m.reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "backup_last_success_timestamp_seconds",
+		Help: "Unix time of the last fully successful database backup (0 = none yet). Alert when time() minus this exceeds a day.",
+	}, func() float64 {
+		fi, err := os.Stat(statusFile)
+		if err != nil {
+			return 0
+		}
+		return float64(fi.ModTime().Unix())
+	}))
 }
 
 // RegisterQueues exports in-process queue depths and the kitchen stream state.

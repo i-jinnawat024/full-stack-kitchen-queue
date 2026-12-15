@@ -3,7 +3,10 @@ package obs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -97,5 +100,35 @@ func TestOpsGaugesAndDatabaseFailure(t *testing.T) {
 	out = scrape(t, m2)
 	if !strings.Contains(out, "ops_snapshot_up 0") || !strings.Contains(out, "go_goroutines") {
 		t.Errorf("a failing snapshot should report ops_snapshot_up 0 and keep other metrics:\n%s", out)
+	}
+}
+
+func TestBackupTimestampFollowsTheStatusFile(t *testing.T) {
+	status := filepath.Join(t.TempDir(), "last_success")
+
+	m := New()
+	m.RegisterBackup(status)
+	if out := scrape(t, m); !strings.Contains(out, "backup_last_success_timestamp_seconds 0") {
+		t.Errorf("no status file means never backed up (0):\n%s", out)
+	}
+
+	if err := os.WriteFile(status, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 15, 3, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(status, at, at); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("backup_last_success_timestamp_seconds %.9g", float64(at.Unix()))
+	if out := scrape(t, m); !strings.Contains(out, want) {
+		t.Errorf("want %q in:\n%s", want, out)
+	}
+
+	// Without a configured file the metric does not exist at all, so an alert on it
+	// stays silent for setups that run no backup container.
+	m2 := New()
+	m2.RegisterBackup("")
+	if out := scrape(t, m2); strings.Contains(out, "backup_last_success") {
+		t.Error("an unconfigured backup must not export the metric")
 	}
 }
