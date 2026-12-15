@@ -21,6 +21,9 @@ func (s *Store) CreateOrder(ctx context.Context, in order.CreateInput) (order.Or
 	if err := order.ValidateCart(in.Lines, in.Note); err != nil {
 		return order.Order{}, false, err
 	}
+	if in.PickupAt.IsZero() {
+		return order.Order{}, false, &order.ValidationError{Msg: "กรุณาเลือกเวลารับอาหาร"}
+	}
 
 	// Fast path: this exact request was already handled.
 	if o, err := s.orderByIdempotencyKey(ctx, in.LineUserID, in.IdempotencyKey); err == nil {
@@ -61,22 +64,73 @@ DO UPDATE SET sold = menu_daily_sales.sold + EXCLUDED.sold
 WHERE menu_daily_sales.sold + EXCLUDED.sold <= $4
 RETURNING sold`
 
+// reserveSlotSQL is the same idea as reserveStockSQL, one row per 15-minute
+// slot. The caller has already checked that one order alone fits in a slot,
+// because the WHERE clause only guards the update path, not a first insert.
+const reserveSlotSQL = `
+INSERT INTO slot_loads (slot_start, load) VALUES ($1, $2)
+ON CONFLICT (slot_start)
+DO UPDATE SET load = slot_loads.load + EXCLUDED.load
+WHERE slot_loads.load + EXCLUDED.load <= $3
+RETURNING load`
+
 func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput) (string, error) {
 	saleDate := s.today()
+
+	settings, err := readSettings(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	if !settings.AcceptingOrders {
+		return "", &order.ClosedError{}
+	}
+	pickup, ok := settings.FindSlot(s.now(), s.loc, in.PickupAt)
+	if !ok {
+		return "", &order.SlotUnavailableError{}
+	}
+
+	method := in.Payment
+	if method == "" {
+		method = order.PayAtPickup
+	}
+	if !method.Valid() {
+		return "", &order.ValidationError{Msg: "วิธีชำระเงินไม่ถูกต้อง"}
+	}
+	var payWithinSecs float64 // 0 = no deadline
+	if method == order.PayPromptPay {
+		if in.PayWithin <= 0 {
+			return "", errors.New("PromptPay order without a payment deadline")
+		}
+		payWithinSecs = in.PayWithin.Seconds()
+		// Count and insert as one step per customer. The advisory lock makes
+		// two simultaneous taps from the same person take turns, so the limit
+		// is exact. It is released when the transaction ends.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "unpaid:"+in.LineUserID); err != nil {
+			return "", err
+		}
+		var waiting int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM orders WHERE line_user_id = $1 AND status = $2`,
+			in.LineUserID, string(order.StatusPendingPayment)).Scan(&waiting); err != nil {
+			return "", err
+		}
+		if waiting >= order.MaxUnpaidOrders {
+			return "", &order.TooManyUnpaidError{}
+		}
+	}
 
 	ids := make([]int64, 0, len(in.Lines))
 	for _, l := range in.Lines {
 		ids = append(ids, l.MenuItemID)
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id, name, price_satang, is_available, daily_limit, options
+		SELECT id, name, price_satang, is_available, prep_load, daily_limit, options
 		FROM menu_items WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return "", err
 	}
 	menuList, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (order.MenuItem, error) {
 		var m order.MenuItem
-		err := row.Scan(&m.ID, &m.Name, &m.PriceSatang, &m.IsAvailable, &m.DailyLimit, &m.Options)
+		err := row.Scan(&m.ID, &m.Name, &m.PriceSatang, &m.IsAvailable, &m.PrepLoad, &m.DailyLimit, &m.Options)
 		return m, err
 	})
 	if err != nil {
@@ -91,6 +145,7 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 	items := make([]order.Item, 0, len(in.Lines))
 	qtyByItem := map[int64]int{}
 	var total int64
+	var load int // kitchen load units this order needs from its slot
 	for _, l := range in.Lines {
 		m, ok := menu[l.MenuItemID]
 		if !ok {
@@ -108,6 +163,7 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 		})
 		qtyByItem[m.ID] += l.Qty
 		total += m.PriceSatang * int64(l.Qty)
+		load += m.PrepLoad * l.Qty
 	}
 
 	// Reserve stock in ascending id order. Every transaction locks rows in the
@@ -131,6 +187,23 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 		}
 	}
 
+	// Then the pickup slot. Lock order is always: dish stock rows (by id),
+	// then the slot row, then the daily counter. A fixed order means two
+	// transactions can wait on each other but never deadlock.
+	if load > 0 {
+		if load > settings.SlotCapacity {
+			return "", &order.ValidationError{Msg: "ออเดอร์ใหญ่เกินกว่าที่ครัวทำได้ใน 1 ช่วง กรุณาแยกสั่งเป็นหลายเวลา"}
+		}
+		var booked int
+		err := tx.QueryRow(ctx, reserveSlotSQL, pickup, load, settings.SlotCapacity).Scan(&booked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", &order.SlotFullError{}
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+
 	// Every order of the day updates this one row, so order creation is
 	// serialized here. That is fine for one shop (a few orders per second at
 	// most) and a good thing to measure when you load test.
@@ -145,11 +218,13 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 
 	var id string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO orders (order_no, sale_date, line_user_id, status, total_satang, note, idempotency_key)
-		VALUES ($1, $2::date, $3, $4, $5, $6, $7)
+		INSERT INTO orders (order_no, sale_date, line_user_id, status, total_satang, note,
+		                    idempotency_key, pickup_at, slot_load, payment_method, pay_by)
+		VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10,
+		        CASE WHEN $11::float8 > 0 THEN now() + make_interval(secs => $11::float8) END)
 		RETURNING id::text`,
-		fmt.Sprintf("%03d", no), saleDate, in.LineUserID, string(order.InitialStatus),
-		total, in.Note, in.IdempotencyKey).Scan(&id)
+		fmt.Sprintf("%03d", no), saleDate, in.LineUserID, string(order.InitialStatusFor(method)),
+		total, in.Note, in.IdempotencyKey, pickup, load, string(method), payWithinSecs).Scan(&id)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +238,7 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 			id, i+1, it.MenuItemID, it.Name, it.PriceSatang, it.Qty, it.Options)
 	}
 	batch.Queue(`INSERT INTO order_events (order_id, from_status, to_status, actor) VALUES ($1::uuid, NULL, $2, $3)`,
-		id, string(order.InitialStatus), string(order.ActorCustomer))
+		id, string(order.InitialStatusFor(method)), string(order.ActorCustomer))
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 		return "", err
 	}
@@ -178,13 +253,16 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 		return order.Order{}, order.ErrInvalidTransition
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var from, owner, orderNo, saleDate string
+		var from, owner, orderNo, saleDate, payment string
+		var pickupAt time.Time
+		var slotLoad int
 		// FOR UPDATE locks the row: if the cook taps "ready" while the
 		// customer taps "cancel", one waits for the other and then sees the
 		// new status, so only one of them succeeds.
 		err := tx.QueryRow(ctx, `
-			SELECT status, line_user_id, order_no, sale_date::text
-			FROM orders WHERE id = $1::uuid FOR UPDATE`, id).Scan(&from, &owner, &orderNo, &saleDate)
+			SELECT status, line_user_id, order_no, sale_date::text, pickup_at, slot_load, payment_method
+			FROM orders WHERE id = $1::uuid FOR UPDATE`, id).
+			Scan(&from, &owner, &orderNo, &saleDate, &pickupAt, &slotLoad, &payment)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return order.ErrNotFound
 		}
@@ -197,7 +275,7 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 			if actor.LineUserID != owner {
 				return order.ErrNotFound // do not reveal that someone else's order exists
 			}
-			if to != order.StatusCancelled || !order.CustomerMayCancel(fromStatus) {
+			if to != order.StatusCancelled || !order.CustomerMayCancel(fromStatus, order.PaymentMethod(payment)) {
 				return order.ErrInvalidTransition
 			}
 		}
@@ -205,8 +283,12 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 			return order.ErrInvalidTransition
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE orders SET status = $2, updated_at = now() WHERE id = $1::uuid`,
-			id, string(to)); err != nil {
+		// Leaving PENDING_PAYMENT for CONFIRMED means the shop saw the money.
+		// Whatever the new status, the payment deadline no longer applies.
+		if _, err := tx.Exec(ctx, `
+			UPDATE orders SET status = $2, updated_at = now(), pay_by = NULL,
+			       paid_at = CASE WHEN status = 'PENDING_PAYMENT' AND $2 = 'CONFIRMED' THEN now() ELSE paid_at END
+			WHERE id = $1::uuid`, id, string(to)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -215,6 +297,19 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 			return err
 		}
 		if to.ReleasesStock() {
+			// Lock the stock rows in id order first, exactly like CreateOrder.
+			// A single UPDATE over several rows locks them in whatever order
+			// the query planner happens to pick, which Postgres does not
+			// promise. Making the order explicit means a future plan change
+			// cannot turn two concurrent cancels into a deadlock. (Defensive:
+			// I could not make the old form deadlock in a test.)
+			if _, err := tx.Exec(ctx, `
+				SELECT 1 FROM menu_daily_sales
+				WHERE sale_date = $2::date
+				  AND menu_item_id IN (SELECT menu_item_id FROM order_items WHERE order_id = $1::uuid)
+				ORDER BY menu_item_id FOR UPDATE`, id, saleDate); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `
 				UPDATE menu_daily_sales m SET sold = GREATEST(m.sold - x.qty, 0)
 				FROM (SELECT menu_item_id, SUM(qty) AS qty FROM order_items
@@ -222,6 +317,13 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 				WHERE m.menu_item_id = x.menu_item_id AND m.sale_date = $2::date`,
 				id, saleDate); err != nil {
 				return err
+			}
+			if slotLoad > 0 {
+				if _, err := tx.Exec(ctx, `
+					UPDATE slot_loads SET load = GREATEST(load - $2, 0) WHERE slot_start = $1`,
+					pickupAt, slotLoad); err != nil {
+					return err
+				}
 			}
 		}
 		if msg := order.NotificationFor(to, orderNo, actor); msg != "" {
@@ -239,7 +341,7 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 	return s.GetOrder(ctx, id)
 }
 
-const orderColumns = `o.id::text, o.order_no, o.line_user_id, o.status, o.total_satang, o.note, o.created_at, o.updated_at`
+const orderColumns = `o.id::text, o.order_no, o.line_user_id, o.status, o.total_satang, o.note, o.pickup_at, o.payment_method, o.pay_by, o.paid_at, o.created_at, o.updated_at`
 
 func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
 	return s.oneOrder(ctx, `WHERE o.id = $1::uuid`, id)
@@ -259,15 +361,18 @@ func (s *Store) ListActiveOrders(ctx context.Context) ([]order.Order, error) {
 	for i, st := range order.ActiveStatuses {
 		statuses[i] = string(st)
 	}
-	return s.queryOrders(ctx, s.pool, `WHERE o.status = ANY($1) ORDER BY o.created_at`, statuses)
+	return s.queryOrders(ctx, s.pool, `WHERE o.status = ANY($1) ORDER BY o.pickup_at, o.created_at`, statuses)
 }
 
-// StalePendingOrderIDs lists unpaid orders older than ttl, for the expirer.
-func (s *Store) StalePendingOrderIDs(ctx context.Context, ttl time.Duration) ([]string, error) {
+// StalePendingOrderIDs lists PromptPay orders still unpaid after their
+// deadline, for the expirer. The deadline is stored on the order when it is
+// placed, so changing PENDING_PAYMENT_TTL never shortens an order already
+// waiting.
+func (s *Store) StalePendingOrderIDs(ctx context.Context) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text FROM orders
-		WHERE status = $1 AND created_at < now() - make_interval(secs => $2)
-		ORDER BY created_at LIMIT 100`, string(order.StatusPendingPayment), ttl.Seconds())
+		WHERE status = $1 AND pay_by < now()
+		ORDER BY pay_by LIMIT 100`, string(order.StatusPendingPayment))
 	if err != nil {
 		return nil, err
 	}
@@ -294,9 +399,11 @@ func (s *Store) queryOrders(ctx context.Context, q querier, where string, args .
 	}
 	orders, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (order.Order, error) {
 		var o order.Order
-		var status string
-		err := row.Scan(&o.ID, &o.OrderNo, &o.LineUserID, &status, &o.TotalSatang, &o.Note, &o.CreatedAt, &o.UpdatedAt)
+		var status, payment string
+		err := row.Scan(&o.ID, &o.OrderNo, &o.LineUserID, &status, &o.TotalSatang, &o.Note, &o.PickupAt,
+			&payment, &o.PayBy, &o.PaidAt, &o.CreatedAt, &o.UpdatedAt)
 		o.Status = order.Status(status)
+		o.Payment = order.PaymentMethod(payment)
 		o.Items = []order.Item{}
 		return o, err
 	})

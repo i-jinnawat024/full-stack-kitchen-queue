@@ -1,0 +1,62 @@
+# What is worth waking someone up (or at least messaging them) for. Each rule
+# names the symptom a shop owner would notice. Prometheus shows them on its
+# /alerts page; wire Alertmanager (LINE Notify is gone, use email or a webhook)
+# when you want them pushed.
+groups:
+  - name: shop
+    rules:
+      - alert: AppDown
+        expr: up{job="app"} == 0
+        for: 1m
+        annotations:
+          summary: The app is not answering Prometheus. Customers cannot order.
+
+      - alert: OrdersSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route="POST /api/orders"}[5m]))) > 1
+        for: 5m
+        annotations:
+          summary: p95 time to place an order is over 1 s.
+
+      - alert: ServerErrors
+        expr: sum(rate(http_errors_total{code="internal"}[5m])) > 0.05
+        for: 5m
+        annotations:
+          summary: The server is returning 5xx errors (more than 3 a minute).
+
+      - alert: DatabasePoolExhausted
+        expr: rate(db_pool_empty_acquires_total[5m]) > 1
+        for: 5m
+        annotations:
+          summary: Requests are waiting for a database connection. Raise the pool or find the slow query.
+
+      - alert: ReadyMessagesStuck
+        expr: notifications_oldest_pending_seconds > 300
+        for: 2m
+        annotations:
+          summary: '"Your food is ready" messages have been waiting over 5 minutes. LINE sending is failing or stuck.'
+
+      - alert: NotificationsFailing
+        expr: notifications{status="FAILED"} > 0
+        for: 10m
+        annotations:
+          summary: Some customer messages failed for good (bad token, blocked bot).
+
+      - alert: WebhookBackedUp
+        expr: webhook_queue_length > 0.8 * webhook_queue_capacity
+        for: 2m
+        annotations:
+          summary: LINE webhook queue is nearly full; the next events will be refused with 503.
+
+      - alert: BackupStale
+        # Exists only when the backup container is deployed (BACKUP_STATUS_FILE).
+        # The timestamp moves only after a dump was written, read back and copied off-site.
+        expr: time() - backup_last_success_timestamp_seconds > 93600
+        for: 10m
+        annotations:
+          summary: No successful database backup in over 26 hours (or none ever). Check `docker compose logs backup`.
+
+      - alert: DatabaseSnapshotFailing
+        expr: ops_snapshot_up == 0
+        for: 5m
+        annotations:
+          summary: The app cannot query its database for the order and notification gauges.

@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+**/node_modules
+web/dist
+backend/bin
+loadtest
+deploy
+*.md

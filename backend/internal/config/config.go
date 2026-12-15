@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+
+	"lineorder/internal/promptpay"
 	"time"
 	_ "time/tzdata" // so Asia/Bangkok works in minimal containers too
 )
@@ -25,8 +27,25 @@ type Config struct {
 	LineLoginChannelID     string // LINE Login channel of the LIFF app
 	LiffID                 string
 
+	// PromptPayID is where customers' transfers go: a mobile number, national
+	// or tax ID, or e-wallet ID. Empty turns PromptPay off (pay at pickup only).
+	PromptPayID string
+
+	// Ordering by chat message (Phase 3). Turned on by an API key; with none,
+	// every chat gets the ordering link as before.
+	AnthropicAPIKey string
+	AnthropicModel  string
+
+	// MetricsAddr is where /metrics is served, on its own port so the public
+	// reverse proxy never exposes it. Empty turns metrics off.
+	MetricsAddr string
+
+	// BackupStatusFile is touched by the backup container after each good
+	// backup; the app exports its age. Empty = no backup metric.
+	BackupStatusFile string
+
 	Location          *time.Location
-	PendingPaymentTTL time.Duration
+	PendingPaymentTTL time.Duration // how long a PromptPay order may wait for the transfer
 	NotifyWorkers     int
 	WebhookWorkers    int
 }
@@ -43,6 +62,11 @@ func Load() (Config, error) {
 		LineChannelAccessToken: env("LINE_CHANNEL_ACCESS_TOKEN", ""),
 		LineLoginChannelID:     env("LINE_LOGIN_CHANNEL_ID", ""),
 		LiffID:                 env("LIFF_ID", ""),
+		PromptPayID:            env("PROMPTPAY_ID", ""),
+		MetricsAddr:            env("METRICS_ADDR", "127.0.0.1:9090"),
+		BackupStatusFile:       env("BACKUP_STATUS_FILE", ""),
+		AnthropicAPIKey:        env("ANTHROPIC_API_KEY", ""),
+		AnthropicModel:         env("ANTHROPIC_MODEL", "claude-opus-5-5"),
 		PendingPaymentTTL:      envDuration("PENDING_PAYMENT_TTL", 15*time.Minute),
 		NotifyWorkers:          envInt("NOTIFY_WORKERS", 2),
 		WebhookWorkers:         envInt("WEBHOOK_WORKERS", 4),
@@ -52,6 +76,12 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("SHOP_TIMEZONE: %w", err)
 	}
 	c.Location = loc
+	if c.PromptPayID != "" {
+		// Fail at startup, not when the first customer tries to pay.
+		if _, err := promptpay.Payload(c.PromptPayID, 100); err != nil {
+			return c, fmt.Errorf("PROMPTPAY_ID: %w", err)
+		}
+	}
 
 	if c.DevAuth {
 		if env("APP_ENV", "development") == "production" {

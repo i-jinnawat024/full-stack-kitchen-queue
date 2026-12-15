@@ -13,22 +13,47 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 
 	"lineorder/internal/config"
 	"lineorder/internal/httpapi"
 	"lineorder/internal/line"
+	"lineorder/internal/nlorder"
+	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
 	"lineorder/internal/service"
 	"lineorder/internal/store"
 	"lineorder/internal/worker"
 )
 
+// httpChat turns a possibly-nil *Service into an interface value that is truly
+// nil when chat ordering is off (a nil pointer inside an interface is not nil).
+func httpChat(c *nlorder.Service) httpapi.ChatReplier {
+	if c == nil {
+		return nil
+	}
+	return c
+}
+
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	// `server healthcheck` is for the container's HEALTHCHECK: the final image
+	// has no curl or shell, so the binary checks itself.
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
+	}
+
+	// LOG_LEVEL=warn drops the per-request access log: useful under load tests.
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(os.Getenv("LOG_LEVEL"))); err != nil && os.Getenv("LOG_LEVEL") != "" {
+		level = slog.LevelInfo
+	}
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	if err := run(log); err != nil {
 		log.Error("server stopped with error", "err", err)
 		os.Exit(1)
@@ -91,6 +116,47 @@ func run(log *slog.Logger) error {
 
 	g, gctx := errgroup.WithContext(ctx)
 
+	liffURL := "https://liff.line.me/" + cfg.LiffID
+	if cfg.LiffID == "" {
+		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
+	}
+
+	var metrics *obs.Metrics
+	if cfg.MetricsAddr != "" {
+		metrics = obs.New()
+		metrics.RegisterPool(st.PoolStat)
+		metrics.RegisterOps(st)
+		metrics.RegisterBackup(cfg.BackupStatusFile)
+	}
+
+	// Ordering by chat message. Without a key the shop works exactly as in
+	// Phase 2: any chat is answered with the ordering link.
+	var chat *nlorder.Service
+	if cfg.AnthropicAPIKey != "" {
+		claude := nlorder.NewClaude(cfg.AnthropicModel, option.WithAPIKey(cfg.AnthropicAPIKey))
+		// Token counts only, never the customer's text: this is how the bill is watched.
+		claude.OnUsage = func(in, out int64) {
+			log.Info("chat order model call", "input_tokens", in, "output_tokens", out)
+			metrics.ChatTokens(in, out)
+		}
+		chat = &nlorder.Service{
+			Extractor: claude,
+			Menu:      st,
+			Drafts:    st,
+			LiffURL:   liffURL,
+			Loc:       cfg.Location,
+			Log:       log,
+			// One customer: 3 messages at once, then one every 10 s.
+			PerUser: nlorder.NewUserLimiter(10*time.Second, 3),
+			// The whole shop: at most 2 model calls a second (burst 10), which caps the bill.
+			Global:    rate.NewLimiter(2, 10),
+			OnOutcome: metrics.ChatOutcome,
+		}
+		log.Info("chat ordering on", "model", cfg.AnthropicModel)
+	} else {
+		log.Info("ANTHROPIC_API_KEY not set: chat ordering is off, chats get the ordering link")
+	}
+
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewHandler(httpapi.Deps{
@@ -106,6 +172,10 @@ func run(log *slog.Logger) error {
 			AppCtx:            gctx,
 			Log:               log,
 			WebDir:            cfg.WebDir,
+			PromptPayID:       cfg.PromptPayID,
+			PayWithin:         cfg.PendingPaymentTTL,
+			Chat:              httpChat(chat),
+			Metrics:           metrics,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -113,18 +183,24 @@ func run(log *slog.Logger) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	liffURL := "https://liff.line.me/" + cfg.LiffID
-	if cfg.LiffID == "" {
-		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
+	metrics.RegisterQueues(
+		func() int { return len(webhookEvents) }, func() int { return cap(webhookEvents) },
+		hub.Dropped, hub.Subscribers)
+	if metrics != nil {
+		g.Go(func() error {
+			log.Info("metrics listening", "addr", cfg.MetricsAddr)
+			return metrics.Serve(gctx, cfg.MetricsAddr)
+		})
 	}
 
 	g.Go(func() error { hub.Run(gctx); return nil })
 	g.Go(func() error { return notifier.Run(gctx) })
 	g.Go(func() error {
 		w := &worker.WebhookWorker{Store: st, Replier: replier, LiffURL: liffURL, Workers: cfg.WebhookWorkers, Log: log}
+		w.Chat = httpChat(chat)
 		return w.Run(gctx, webhookEvents)
 	})
-	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, cfg.PendingPaymentTTL, log) })
+	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.HTTPAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -145,4 +221,26 @@ func run(log *slog.Logger) error {
 	err = g.Wait()
 	log.Info("all goroutines stopped")
 	return err
+}
+
+// healthcheck asks the local server's /healthz (which pings the database) and
+// returns the process exit code for Docker: 0 healthy, 1 not.
+func healthcheck() int {
+	addr := os.Getenv("HTTP_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	c := http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
 }

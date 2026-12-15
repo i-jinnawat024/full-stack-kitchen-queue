@@ -105,3 +105,24 @@ func TestUnsubscribeTwiceIsSafe(t *testing.T) {
 	unsub()
 	unsub()
 }
+
+func TestSubscribersCount(t *testing.T) {
+	h, _ := startHub(t)
+	waitFor := func(want int64) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for h.Subscribers() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("subscribers = %d, want %d", h.Subscribers(), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	_, stop1 := h.Subscribe()
+	_, stop2 := h.Subscribe()
+	waitFor(2)
+	stop1()
+	waitFor(1)
+	stop2()
+	waitFor(0)
+}

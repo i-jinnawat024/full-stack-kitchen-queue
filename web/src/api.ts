@@ -12,6 +12,7 @@ export interface MenuItem {
   name: string
   price_satang: number
   is_available: boolean
+  prep_load: number // kitchen effort per portion; 0 for drinks
   daily_limit: number | null
   sold_today: number
   remaining: number | null
@@ -26,21 +27,56 @@ export interface OrderItem {
   options: string[]
 }
 
+export type PaymentMethod = 'cash' | 'promptpay'
+
 export interface Order {
   id: string
   order_no: string
   status: Status
   total_satang: number
   note: string
+  pickup_at: string
+  payment_method: PaymentMethod
+  pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
+  paid_at?: string
+  pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   items: OrderItem[]
   created_at: string
   updated_at: string
+}
+
+export interface CustomerSlot {
+  start: string
+  remaining: number
+  available: boolean
+}
+
+export interface ShopSlot extends CustomerSlot {
+  load: number
+  capacity: number
+}
+
+export interface ShopSettings {
+  accepting_orders: boolean
+  slot_capacity: number
+  open_minute: number
+  close_minute: number
+  min_lead_minutes: number
 }
 
 export interface CartLine {
   menu_item_id: number
   qty: number
   options: string[]
+}
+
+/** A cart suggested from the customer's chat message. Nothing is reserved. */
+export interface Draft {
+  id: string
+  lines: CartLine[]
+  note: string
+  pickup_hint: string // "HH:MM" or ""
+  expires_at: string
 }
 
 export class ApiError extends Error {
@@ -95,8 +131,31 @@ async function request<T>(
 
 export const api = {
   menu: () => request<{ items: MenuItem[] }>('GET', '/api/menu'),
-  createOrder: (items: CartLine[], note: string, idempotencyKey: string) =>
-    request<Order>('POST', '/api/orders', { items, note }, { 'Idempotency-Key': idempotencyKey }),
+  slots: () =>
+    request<{
+      accepting_orders: boolean
+      open_minute: number
+      close_minute: number
+      slots: CustomerSlot[]
+      payment_methods: PaymentMethod[]
+      pay_within_secs: number
+    }>('GET', '/api/slots'),
+  createOrder: (
+    items: CartLine[],
+    note: string,
+    pickupAt: string,
+    payment: PaymentMethod,
+    idempotencyKey: string,
+  ) =>
+    request<Order>(
+      'POST',
+      '/api/orders',
+      { items, note, pickup_at: pickupAt, payment_method: payment },
+      { 'Idempotency-Key': idempotencyKey },
+    ),
+  draft: (id: string) => request<Draft>('GET', `/api/drafts/${encodeURIComponent(id)}`),
+  /** Dev only: type what a customer would send in LINE and read the bot's reply. */
+  devChat: (text: string) => request<{ reply: string }>('POST', '/api/dev/chat', { text }),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
@@ -104,6 +163,9 @@ export const api = {
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
+  shopSettings: () => request<{ settings: ShopSettings; slots: ShopSlot[] }>('GET', '/api/shop/settings'),
+  shopUpdateSettings: (patch: { accepting_orders?: boolean; slot_capacity?: number }) =>
+    request<ShopSettings>('PATCH', '/api/shop/settings', patch),
   shopMenu: () => request<{ items: MenuItem[] }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
@@ -121,6 +183,14 @@ export const statusLabel: Record<Status, string> = {
   CANCELLED: 'ยกเลิก',
   EXPIRED: 'หมดเวลา',
 }
+
+/** "12:15" in the viewer's time zone. The shop and its customers share one. */
+export const clock = (iso: string) =>
+  new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
+
+/** 600 -> "10:00" */
+export const minuteToClock = (m: number) =>
+  `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 
 export const timeOf = (iso: string) =>
   new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })

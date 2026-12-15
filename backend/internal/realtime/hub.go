@@ -27,6 +27,7 @@ type Hub struct {
 	publish     chan Event
 	done        chan struct{}
 	dropped     atomic.Int64
+	subscribers atomic.Int64
 }
 
 func NewHub() *Hub {
@@ -54,9 +55,11 @@ func (h *Hub) Run(ctx context.Context) {
 			return
 		case c := <-h.subscribe:
 			subs[c] = struct{}{}
+			h.subscribers.Store(int64(len(subs)))
 		case c := <-h.unsubscribe:
 			delete(subs, c)
 			close(c)
+			h.subscribers.Store(int64(len(subs)))
 		case e := <-h.publish:
 			for c := range subs {
 				select {
@@ -102,6 +105,9 @@ func (h *Hub) Publish(e Event) {
 	}
 }
 
-// Dropped counts events skipped because a screen was too slow. In a real
-// deployment you would export this as a metric and alert on it.
+// Dropped counts events skipped because a screen was too slow. It is exported
+// as kitchen_stream_dropped_events_total.
 func (h *Hub) Dropped() int64 { return h.dropped.Load() }
+
+// Subscribers is how many kitchen screens are connected right now.
+func (h *Hub) Subscribers() int64 { return h.subscribers.Load() }

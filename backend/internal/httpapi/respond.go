@@ -24,6 +24,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
+	if rec, ok := w.(interface{ setErrCode(string) }); ok {
+		rec.setErrCode(code)
+	}
 	var b errorBody
 	b.Error.Code, b.Error.Message = code, msg
 	writeJSON(w, status, b)
@@ -46,11 +49,23 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 func (a *api) writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 	var ve *order.ValidationError
 	var so *order.SoldOutError
+	var closed *order.ClosedError
+	var unavailable *order.SlotUnavailableError
+	var full *order.SlotFullError
+	var tooMany *order.TooManyUnpaidError
 	switch {
 	case errors.As(err, &ve):
 		writeError(w, http.StatusBadRequest, "invalid", ve.Msg)
 	case errors.As(err, &so):
 		writeError(w, http.StatusConflict, "sold_out", so.Error())
+	case errors.As(err, &closed):
+		writeError(w, http.StatusConflict, "closed", closed.Error())
+	case errors.As(err, &unavailable):
+		writeError(w, http.StatusConflict, "slot_unavailable", unavailable.Error())
+	case errors.As(err, &full):
+		writeError(w, http.StatusConflict, "slot_full", full.Error())
+	case errors.As(err, &tooMany):
+		writeError(w, http.StatusConflict, "too_many_unpaid", tooMany.Error())
 	case errors.Is(err, order.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "ไม่พบรายการ")
 	case errors.Is(err, order.ErrInvalidTransition):
