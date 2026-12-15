@@ -126,6 +126,7 @@ func run(log *slog.Logger) error {
 		metrics = obs.New()
 		metrics.RegisterPool(st.PoolStat)
 		metrics.RegisterOps(st)
+		metrics.RegisterBackup(cfg.BackupStatusFile)
 	}
 
 	// Ordering by chat message. Without a key the shop works exactly as in

@@ -1,0 +1,48 @@
+name: publish-image
+
+# Builds the production image on a runner with enough memory (compiling the
+# Anthropic SDK needs more than 2 GB) and publishes it to GitHub Container
+# Registry, so the server only ever pulls: it never compiles anything.
+#
+# Runs when main changes (a release) or when you tag one (git tag v1.2.0 && git push --tags).
+# Needs two repository VARIABLES (Settings > Secrets and variables > Actions > Variables):
+#   VITE_LIFF_ID     your LIFF id. It is compiled into the web bundle (public, not a secret)
+#   VITE_SHOP_NAME   optional, the shop's name shown in the page header
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write # the built-in GITHUB_TOKEN pushes the image; no personal token is stored
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VITE_LIFF_ID=${{ vars.VITE_LIFF_ID }}
+            VITE_SHOP_NAME=${{ vars.VITE_SHOP_NAME }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

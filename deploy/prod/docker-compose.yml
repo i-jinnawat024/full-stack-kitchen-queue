@@ -7,8 +7,17 @@
 # are reachable inside the compose network only.
 name: line-food-order
 
+# Docker keeps container logs forever by default, which eventually fills the
+# disk. Keep the last 5 x 10 MB per container.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   db:
+    logging: *logging
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
@@ -25,6 +34,7 @@ services:
       retries: 20
 
   app:
+    logging: *logging
     # Set APP_IMAGE to an image built elsewhere (CI, your laptop) to skip building
     # on a small server: compiling the Anthropic SDK needs more than 2 GB of memory.
     image: ${APP_IMAGE:-line-food-order:local}
@@ -51,8 +61,39 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-5-5}
       SHOP_TIMEZONE: Asia/Bangkok
+      BACKUP_STATUS_FILE: /backups/last_success
+    volumes:
+      - backups:/backups:ro # only to read when the last backup finished (a metric)
+
+  backup:
+    build: ./backup
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Bangkok
+      PGHOST: db
+      PGUSER: food
+      PGDATABASE: food
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_HOUR: ${BACKUP_HOUR:-3}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      # Off-site copy (strongly recommended: a backup on the same disk dies with the
+      # server). Any rclone remote configured through environment variables; the
+      # remote must be named "offsite". See deploy/prod/README.md.
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-}
+      RCLONE_CONFIG_OFFSITE_TYPE: ${RCLONE_CONFIG_OFFSITE_TYPE:-}
+      RCLONE_CONFIG_OFFSITE_PROVIDER: ${RCLONE_CONFIG_OFFSITE_PROVIDER:-}
+      RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID: ${RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID:-}
+      RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY: ${RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY:-}
+      RCLONE_CONFIG_OFFSITE_ENDPOINT: ${RCLONE_CONFIG_OFFSITE_ENDPOINT:-}
+    volumes:
+      - backups:/backups
 
   caddy:
+    logging: *logging
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on:
@@ -68,6 +109,7 @@ services:
       - caddy_data:/data # the TLS certificates: keep this volume
 
   prometheus:
+    logging: *logging
     image: prom/prometheus:v3.5.0
     restart: unless-stopped
     command:
@@ -82,5 +124,6 @@ services:
 
 volumes:
   pgdata:
+  backups:
   caddy_data:
   promdata:
