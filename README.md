@@ -134,6 +134,7 @@ UPDATE shop_settings SET open_minute = 600, close_minute = 1200, min_lead_minute
 make test               # unit tests + race detector
 make test-integration   # รวม test ที่ยิง Postgres จริง
 make eval               # วัดคุณภาพโมเดลอ่านออเดอร์ (เรียก API จริง เสียเงิน)
+make loadtest           # จำลองลูกค้าช่วงเร่งด่วนด้วย k6 (ดู "Load test")
 ```
 
 test ที่ควรอ่านก่อนอยู่ใน `backend/internal/store/store_integration_test.go`:
@@ -148,6 +149,68 @@ test ที่ควรอ่านก่อนอยู่ใน `backend/inter
 - **TestUnpaidOrdersPerCustomerAreLimited**: กดสั่งโอน 6 ครั้งพร้อมกันจากคนเดียว ต้องผ่านแค่ 2 (ถอด advisory lock ออกแล้ว test นี้ล้ม จึงพิสูจน์ได้จริง)
 
 test ฝั่งฐานข้อมูลล็อกนาฬิกาไว้ที่ 11:00 ทำให้ผลเหมือนเดิมไม่ว่าจะรันตอนกี่โมง
+
+## Observability (Phase 4)
+
+server เปิด Prometheus metrics ที่พอร์ตแยก (`METRICS_ADDR`, ค่าเริ่มต้น `127.0.0.1:9090`, path `/metrics`) ไม่ใช่พอร์ตสาธารณะ ลูกค้าจึงเข้าไม่ถึง (ทดสอบแล้วผ่าน Caddy: `/metrics` บน HTTPS ได้หน้าเว็บ ไม่ใช่ metrics) แต่ละ metric ตอบคำถามที่ไม่ต้องไล่อ่าน log:
+
+| metric | ตอบว่า |
+|---|---|
+| `http_request_duration_seconds{route,method,status}` | endpoint ไหนช้า (p95/p99) route เป็น pattern เช่น `GET /api/orders/{id}` ไม่ใช่ path จริง |
+| `http_errors_total{route,code}` | ถูกปฏิเสธเพราะอะไร (`sold_out`, `slot_full`, `too_many_unpaid`) หรือ `internal` (5xx, รวม panic) |
+| `orders_created_total{payment}` | กี่ออเดอร์ แยกเงินสด/พร้อมเพย์ (ไม่นับการส่งซ้ำด้วย idempotency key) |
+| `db_pool_empty_acquires_total`, `db_pool_acquire_wait_seconds_total`, `db_pool_connections_*` | request ต้องรอ connection ฐานข้อมูลไหม |
+| `webhook_queue_length` / `_capacity` | คิว webhook ของ LINE ใกล้เต็มไหม (เต็มแล้วจะตอบ 503) |
+| `kitchen_stream_subscribers`, `kitchen_stream_dropped_events_total` | มีจอครัวต่ออยู่กี่จอ และจอไหนตามไม่ทันจนข้าม event |
+| `notifications{status}`, `notifications_oldest_pending_seconds` | ข้อความ "อาหารพร้อมแล้ว" ค้างไหม (ตัวเลขนี้โตเรื่อยๆ = ส่ง LINE ไม่ออก) |
+| `orders_last_24h{status}` | ออเดอร์ 24 ชั่วโมงล่าสุดแต่ละสถานะ `PENDING_PAYMENT` เยอะ = ลูกค้าไม่โอน |
+| `chat_order_messages_total{outcome}`, `chat_order_tokens_total{direction}` | แชทสั่งอาหารจบแบบไหน (draft / model_error / rate_limited ...) และใช้ token ไปเท่าไร |
+
+สองตัวแรกมาจาก middleware ตัวเดียว (`logRequests`) ที่ทำงานใน `defer` จึงนับ handler ที่ panic เป็น 500 ด้วย ส่วนตัวที่เป็นสถานะสด (`notifications`, `orders_last_24h`, `db_pool_*`, `webhook_queue_*`) อ่านตอน scrape ผ่าน collector ถ้าฐานข้อมูลล่ม scrape ไม่พัง แต่ `ops_snapshot_up` จะเป็น 0
+
+`deploy/prod/alerts.yml` มี 8 กฎที่เขียนเป็นอาการที่เจ้าของร้านเห็น: app ล่ม, สั่งช้า (p95 > 1 วินาที), มี 5xx, pool ฐานข้อมูลเต็ม, ข้อความ "พร้อมแล้ว" ค้างเกิน 5 นาที, notification ส่งไม่สำเร็จถาวร, คิว webhook เกือบเต็ม, อ่านสถานะจากฐานข้อมูลไม่ได้ (Prometheus ตรวจไวยากรณ์แล้วด้วย `promtool`) ยังไม่ได้ต่อ Alertmanager จึงเห็นได้ที่หน้า `/alerts` ของ Prometheus เท่านั้น ยังไม่มี Grafana dashboard
+
+## Load test (Phase 4)
+
+```bash
+make loadtest                                  # ลูกค้า 200 คนใน 5 นาที
+CUSTOMERS=9000 DURATION=2m make loadtest       # หนักกว่าร้านจริงมาก
+LOAD_POOL=10 CUSTOMERS=9000 DURATION=2m make loadtest   # ลองขนาด pool อื่น
+```
+
+ต้องมี [k6](https://k6.io) (`brew install k6`) `loadtest/run.sh` สร้างฐานข้อมูลใหม่ `food_load` กับ server พอร์ต 18081 ที่แยกจากข้อมูล dev, ตั้งโซนเวลาให้ร้านเปิดอยู่เสมอ (ไม่งั้นตอนกลางคืนไม่มีช่วงเวลารับ), รัน k6 แล้วสรุปมุมมองของ server เอง (pool, error, คิว) ท้ายการรัน
+
+สถานการณ์ใน `loadtest/rush.js`: ลูกค้าแต่ละคนเปิดเมนู ดูช่วงเวลา คิด 2–6 วินาที สั่ง (เมนูผสม 35% เป็นเมนูที่มีของจำกัด, เลือกจาก 8 ช่วงเวลาถัดไป ทำให้บางแถวร้อน) แล้วเช็คออเดอร์ 3 ครั้ง พร้อมจอครัว 2 จอที่ขยับออเดอร์อายุเกิน 20 วินาที ลูกค้า **เข้ามาตามอัตราที่ตั้งไว้ไม่ว่า server จะช้าลงหรือไม่** (`constant-arrival-rate`) เหมือนคิวหน้าร้านจริง ผ่าน/ไม่ผ่านวัดจาก 5xx และ latency; `409 sold_out/slot_full` คือกฎธุรกิจทำงาน ไม่นับเป็นความล้มเหลว
+
+ผลที่วัดได้ (เครื่อง Mac 8 คอร์ที่รัน k6, server และ Postgres ใน Docker พร้อมกัน ตัวเลขสัมบูรณ์จึงเป็นของเครื่องนี้เท่านั้น รันครั้งเดียวต่อค่า):
+
+| ลูกค้า/วินาที | request/วินาที | สั่งสำเร็จ | create_order p95 / p99 | pool |
+|---|---|---|---|---|
+| 1.7 (200 ใน 2 นาที) | 10 | 76 | 17 ms / 52 ms | 10 |
+| 25 (3,000 ใน 2 นาที) | 83 | 695 | 23 ms / 71 ms | 10 |
+| 75 (9,000 ใน 2 นาที) | 250 | 1,740 | **48 ms / 379 ms** | 10 |
+| 75 (เท่ากัน) | 250 | 1,777 | **12 ms / 29 ms** | **25** |
+
+- **ทุก threshold ผ่านและไม่มี 5xx เลยแม้ที่ 75 ลูกค้า/วินาที** ร้านเดียวที่ยุ่งมากอาจมี 10 ออเดอร์/นาที ระบบนี้จึงเกินที่ต้องใช้หลายสิบเท่า อย่าตีความเป็นว่ารองรับร้านเป็นพันสาขา
+- คอขวดแรกที่เจอคือ **connection pool ฐานข้อมูล** ไม่ใช่ SQL ที่ผมคาดไว้ (แถว `daily_counters` / `slot_loads`): ที่ pool 10 และ 75 ลูกค้า/วินาที เกิดการรอ connection 2,042 ครั้ง รวม 156 วินาที p99 ของการสั่งพุ่งเป็น 379 ms; ที่ pool 25 รอรวม 1.25 วินาที p99 เหลือ 29 ms จึงเปลี่ยนค่าเริ่มต้นเป็น 25 (ปรับได้ด้วย `&pool_max_conns=N` ใน `DATABASE_URL`, Postgres รับ 100) และ metric `db_pool_empty_acquires_total` คือสัญญาณที่ใช้ดูว่าควรปรับ
+- ตัวเลขนี้ไม่ได้พิสูจน์ว่า row lock บนเมนูที่มีของจำกัดไม่เป็นปัญหา: เมนูที่หมดแล้วตอบ `sold_out` เร็ว (6,024 ครั้งในรอบหนัก) ถ้าอยากวัดจริงให้ทำแบบฝึกหัดข้อ 1 ด้วยเมนูที่ stock เยอะแต่ทุกคนสั่งตัวเดียวกัน
+- k6 ใช้ dev auth (`X-Dev-User`) จึงไม่ได้วัดการตรวจ LINE ID token และไม่ได้รัน webhook/LINE จริง
+
+## Deploy (Phase 4)
+
+เครื่องเดียว ใช้ `deploy/prod/docker-compose.yml`: Postgres + app (Go server พร้อมเว็บที่ build แล้วอยู่ใน image เดียว) + Caddy (HTTPS อัตโนมัติ จำเป็นสำหรับ LIFF และ webhook ของ LINE) + Prometheus มีแต่ Caddy ที่เปิดพอร์ต (80/443)
+
+```bash
+cp deploy/prod/env.example deploy/prod/.env      # กรอกค่า (DOMAIN ต้องชี้ DNS มาที่เครื่องนี้แล้ว)
+docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up -d --build
+```
+
+จากนั้นตั้ง LIFF Endpoint URL เป็น `https://<DOMAIN>/` และ Webhook URL ของ Messaging API เป็น `https://<DOMAIN>/webhook/line` (ดู "ต่อ LINE จริง")
+
+- image เป็น distroless (ไม่มี shell) healthcheck คือ `server healthcheck` ที่เช็คตัวเอง ผ่าน `/healthz` ซึ่ง ping ฐานข้อมูล; ทดสอบ stack ทั้งชุดในเครื่องแล้ว (HTTPS ผ่าน Caddy, หน้าเว็บ, API, SSE ของจอครัวไม่ถูก buffer, `/metrics` ไม่หลุดออกพอร์ตสาธารณะ, Prometheus scrape ได้) โดยใช้ binary ที่ compile บนเครื่องแทนขั้น build ใน Docker เพราะเหตุผลด้านล่าง
+- **`docker build` ต้องใช้แรมเยอะ**: การ compile Anthropic SDK ถูกฆ่าด้วย out-of-memory ใน Docker VM ขนาด 1.9 GB ของผม (ลอง `-p 1`, `GOGC` แล้วก็ยังไม่พอ) จึงต้องให้ Docker Desktop 4 GB ขึ้นไป หรือ build ที่อื่น (CI) แล้วตั้ง `APP_IMAGE` ให้เซิร์ฟเวอร์ดึง image ไปรันโดยไม่ต้อง build เอง ขั้น `docker build` ใน Dockerfile ตัวจริง (ขั้น web ผ่านแล้ว) ยังไม่เคยรันจนจบ จึงยังไม่ได้พิสูจน์บนเครื่องนี้ ให้ดูผลที่ job `image` ของ CI
+- `.github/workflows/ci.yml` รัน gofmt, vet, test พร้อม Postgres และ race detector, ตรวจเว็บ (tsc, lint, build) และ build image
+- **ยังไม่มี**: backup ฐานข้อมูล (อย่างน้อย `pg_dump` ตามเวลา), log ที่ส่งออกนอกเครื่อง, การ deploy โดยไม่มี downtime, Alertmanager
 
 ## ต่อ LINE จริง
 
@@ -215,4 +278,4 @@ test ฝั่งฐานข้อมูลล็อกนาฬิกาไว
 - [x] **Phase 2**: PromptPay QR (ลูกค้าเลือกโอนหรือจ่ายตอนรับ, ร้านกดยืนยันรับเงิน, expirer คืนของเมื่อหมดเวลา)
 - [ ] **Phase 2b**: ตรวจสลิปอัตโนมัติ (ผู้ให้บริการตรวจสลิปของธนาคาร) แทนที่ร้านกดเอง
 - [x] **Phase 3**: สั่งด้วยข้อความในแชท ผ่าน LLM (structured output → ตะกร้า → ลูกค้ากดยืนยัน) + eval set (ยังไม่ได้รัน eval กับโมเดลจริง)
-- [ ] **Phase 4**: load test, observability, deploy
+- [x] **Phase 4**: load test (k6), observability (Prometheus), deploy (Docker + Caddy + CI) พร้อมข้อจำกัดที่บันทึกไว้ในหัวข้อ Deploy

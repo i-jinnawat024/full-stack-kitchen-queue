@@ -154,3 +154,25 @@ func TestReplyGuardsAgainstCostAbuse(t *testing.T) {
 		t.Fatalf("global limit: model called %d times, want 2", ex2.calls)
 	}
 }
+
+func TestOutcomesAreReported(t *testing.T) {
+	var got []string
+	run := func(svc *Service, text string) {
+		svc.OnOutcome = func(o string) { got = append(got, o) }
+		svc.Reply(context.Background(), "U1", text)
+	}
+	ok := &fakeExtractor{raw: Raw{Lines: []RawLine{{MenuItemID: 1, Qty: 1}}}}
+	run(newTestService(ok, fakeMenu{}, &fakeDrafts{}), "กะเพรา")
+	run(newTestService(&fakeExtractor{err: errors.New("503")}, fakeMenu{}, &fakeDrafts{}), "กะเพรา")
+	run(newTestService(&fakeExtractor{}, fakeMenu{}, &fakeDrafts{}), "สวัสดี")
+	run(newTestService(ok, fakeMenu{}, &fakeDrafts{}), strings.Repeat("ก", MaxTextRunes+1))
+	run(newTestService(ok, fakeMenu{err: errors.New("db")}, &fakeDrafts{}), "กะเพรา")
+	limited := newTestService(ok, fakeMenu{}, &fakeDrafts{})
+	limited.PerUser = NewUserLimiter(time.Hour, 0)
+	run(limited, "กะเพรา")
+
+	want := []string{"draft", "model_error", "no_order", "too_long", "error", "rate_limited"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+}

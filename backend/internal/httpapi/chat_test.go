@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"lineorder/internal/obs"
 )
 
 type echoChat struct{ user, text string }
@@ -66,5 +68,53 @@ func TestDraftEndpointNeedsAUserAndAValidID(t *testing.T) {
 	// A malformed id is answered before the database is touched (no Store in this test).
 	if w := do(h, "GET", "/api/drafts/not-a-uuid", "", "alice"); w.Code != http.StatusNotFound {
 		t.Fatalf("want 404 for a malformed id, got %d", w.Code)
+	}
+}
+
+func scrapeMetrics(m *obs.Metrics) string {
+	w := httptest.NewRecorder()
+	m.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	return w.Body.String()
+}
+
+// The route label is the mux pattern, never the raw path: one series per
+// endpoint, not one per order id.
+func TestRequestMetricsUseRoutePatternAndErrorCode(t *testing.T) {
+	m := obs.New()
+	h := NewHandler(Deps{DevAuth: true, Metrics: m, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	do(h, "GET", "/api/drafts/not-a-uuid", "", "alice") // 404 not_found from the handler
+	do(h, "GET", "/api/drafts/also-bad", "", "alice")
+	do(h, "GET", "/api/nope", "", "") // no route
+
+	out := scrapeMetrics(m)
+	for _, want := range []string{
+		`http_request_duration_seconds_count{method="GET",route="GET /api/drafts/{id}",status="404"} 2`,
+		`http_errors_total{code="not_found",route="GET /api/drafts/{id}"} 2`,
+		`route="unmatched"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("scrape is missing %q", want)
+		}
+	}
+	if strings.Contains(out, "not-a-uuid") {
+		t.Error("raw paths must never become label values")
+	}
+}
+
+type panicChat struct{}
+
+func (panicChat) Reply(context.Context, string, string) string { panic("boom") }
+
+func TestPanickingHandlerIsCountedAs500(t *testing.T) {
+	m := obs.New()
+	h := NewHandler(Deps{DevAuth: true, Chat: panicChat{}, Metrics: m, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if w := do(h, "POST", "/api/dev/chat", `{"text":"x"}`, "alice"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d", w.Code)
+	}
+	out := scrapeMetrics(m)
+	if !strings.Contains(out, `http_errors_total{code="internal",route="POST /api/dev/chat"} 1`) ||
+		!strings.Contains(out, `status="500"`) {
+		t.Errorf("a panic should show up as a 500 and an internal error:\n%s", out)
 	}
 }

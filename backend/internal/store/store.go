@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,9 +41,15 @@ func New(ctx context.Context, url string, loc *time.Location) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
-	// A small pool is plenty for one shop. Requests beyond this wait for a
-	// free connection instead of overloading Postgres.
-	cfg.MaxConns = 10
+	// Requests beyond the pool wait for a free connection instead of
+	// overloading Postgres. 25 comes from the load test (loadtest/): at 75
+	// customers a second a pool of 10 made p99 order time 379 ms with 156 s of
+	// total waiting; 25 made it 29 ms and 1 s. A real shop needs far less, but
+	// the headroom costs nothing (Postgres allows 100). Add `&pool_max_conns=N`
+	// to DATABASE_URL to change it, and watch db_pool_empty_acquires_total.
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = 25
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err

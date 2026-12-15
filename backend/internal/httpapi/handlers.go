@@ -106,6 +106,7 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
+		a.Metrics.OrderCreated(string(o.Payment))
 	}
 	writeJSON(w, status, a.withQR(o))
 }

@@ -25,8 +25,8 @@ func TestDraftIsPrivateAndExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.ID == "" || time.Until(d.ExpiresAt) < 29*time.Minute || time.Until(d.ExpiresAt) > DraftTTL {
-		t.Fatalf("id=%q expires in %v, want about %v", d.ID, time.Until(d.ExpiresAt), DraftTTL)
+	if d.ID == "" || time.Until(d.ExpiresAt) < 29*time.Minute || time.Until(d.ExpiresAt) > DraftTTL+time.Minute {
+		t.Fatalf("id=%q expires in %v, want about %v (the database clock sets it, so allow a little skew)", d.ID, time.Until(d.ExpiresAt), DraftTTL)
 	}
 
 	got, err := s.GetDraft(ctx, d.ID, "UA")

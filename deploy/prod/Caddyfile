@@ -1,0 +1,12 @@
+# Caddy gets and renews the HTTPS certificate for $DOMAIN by itself.
+# LIFF and the LINE webhook both require HTTPS.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# The kitchen screen's live stream must not be buffered.
+	@stream path /api/shop/stream
+	reverse_proxy @stream app:8080 {
+		flush_interval -1
+	}
+	reverse_proxy app:8080
+}

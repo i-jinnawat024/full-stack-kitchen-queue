@@ -36,6 +36,10 @@ type Config struct {
 	AnthropicAPIKey string
 	AnthropicModel  string
 
+	// MetricsAddr is where /metrics is served, on its own port so the public
+	// reverse proxy never exposes it. Empty turns metrics off.
+	MetricsAddr string
+
 	Location          *time.Location
 	PendingPaymentTTL time.Duration // how long a PromptPay order may wait for the transfer
 	NotifyWorkers     int
@@ -55,6 +59,7 @@ func Load() (Config, error) {
 		LineLoginChannelID:     env("LINE_LOGIN_CHANNEL_ID", ""),
 		LiffID:                 env("LIFF_ID", ""),
 		PromptPayID:            env("PROMPTPAY_ID", ""),
+		MetricsAddr:            env("METRICS_ADDR", "127.0.0.1:9090"),
 		AnthropicAPIKey:        env("ANTHROPIC_API_KEY", ""),
 		AnthropicModel:         env("ANTHROPIC_MODEL", "claude-opus-5-5"),
 		PendingPaymentTTL:      envDuration("PENDING_PAYMENT_TTL", 15*time.Minute),

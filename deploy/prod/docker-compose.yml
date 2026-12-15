@@ -1,0 +1,86 @@
+# Production on one small VM: Postgres + the app + Caddy (HTTPS) + Prometheus.
+#
+#   cp deploy/prod/env.example deploy/prod/.env      # then fill it in
+#   docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up -d --build
+#
+# Only Caddy publishes ports (80, 443). The database, the app and the metrics
+# are reachable inside the compose network only.
+name: line-food-order
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: food
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: food
+      TZ: Asia/Bangkok
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U food -d food"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    # Set APP_IMAGE to an image built elsewhere (CI, your laptop) to skip building
+    # on a small server: compiling the Anthropic SDK needs more than 2 GB of memory.
+    image: ${APP_IMAGE:-line-food-order:local}
+    build:
+      context: ../..
+      args:
+        VITE_LIFF_ID: ${LIFF_ID:?set LIFF_ID}
+        VITE_SHOP_NAME: ${SHOP_NAME:-ร้านของเรา}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgres://food:${POSTGRES_PASSWORD}@db:5432/food?sslmode=disable
+      METRICS_ADDR: ":9090" # inside the network only; Prometheus scrapes it
+      LIFF_ID: ${LIFF_ID}
+      LINE_LOGIN_CHANNEL_ID: ${LINE_LOGIN_CHANNEL_ID:?set LINE_LOGIN_CHANNEL_ID}
+      LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?set LINE_CHANNEL_SECRET}
+      LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:?set LINE_CHANNEL_ACCESS_TOKEN}
+      SHOP_PIN: ${SHOP_PIN:?set SHOP_PIN}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (openssl rand -hex 32)}
+      PROMPTPAY_ID: ${PROMPTPAY_ID:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-5-5}
+      SHOP_TIMEZONE: Asia/Bangkok
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # the TLS certificates: keep this volume
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    # To look at it from your own machine: ssh -L 9090:prometheus:9090 ... or add
+    # `ports: ["127.0.0.1:9090:9090"]` (never a public port).
+
+volumes:
+  pgdata:
+  caddy_data:
+  promdata:

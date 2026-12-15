@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"lineorder/internal/httpapi"
 	"lineorder/internal/line"
 	"lineorder/internal/nlorder"
+	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
 	"lineorder/internal/service"
 	"lineorder/internal/store"
@@ -40,7 +42,18 @@ func httpChat(c *nlorder.Service) httpapi.ChatReplier {
 }
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	// `server healthcheck` is for the container's HEALTHCHECK: the final image
+	// has no curl or shell, so the binary checks itself.
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck())
+	}
+
+	// LOG_LEVEL=warn drops the per-request access log: useful under load tests.
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(os.Getenv("LOG_LEVEL"))); err != nil && os.Getenv("LOG_LEVEL") != "" {
+		level = slog.LevelInfo
+	}
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	if err := run(log); err != nil {
 		log.Error("server stopped with error", "err", err)
 		os.Exit(1)
@@ -108,13 +121,23 @@ func run(log *slog.Logger) error {
 		liffURL = "(ยังไม่ได้ตั้งค่า LIFF_ID)"
 	}
 
+	var metrics *obs.Metrics
+	if cfg.MetricsAddr != "" {
+		metrics = obs.New()
+		metrics.RegisterPool(st.PoolStat)
+		metrics.RegisterOps(st)
+	}
+
 	// Ordering by chat message. Without a key the shop works exactly as in
 	// Phase 2: any chat is answered with the ordering link.
 	var chat *nlorder.Service
 	if cfg.AnthropicAPIKey != "" {
 		claude := nlorder.NewClaude(cfg.AnthropicModel, option.WithAPIKey(cfg.AnthropicAPIKey))
 		// Token counts only, never the customer's text: this is how the bill is watched.
-		claude.OnUsage = func(in, out int64) { log.Info("chat order model call", "input_tokens", in, "output_tokens", out) }
+		claude.OnUsage = func(in, out int64) {
+			log.Info("chat order model call", "input_tokens", in, "output_tokens", out)
+			metrics.ChatTokens(in, out)
+		}
 		chat = &nlorder.Service{
 			Extractor: claude,
 			Menu:      st,
@@ -125,7 +148,8 @@ func run(log *slog.Logger) error {
 			// One customer: 3 messages at once, then one every 10 s.
 			PerUser: nlorder.NewUserLimiter(10*time.Second, 3),
 			// The whole shop: at most 2 model calls a second (burst 10), which caps the bill.
-			Global: rate.NewLimiter(2, 10),
+			Global:    rate.NewLimiter(2, 10),
+			OnOutcome: metrics.ChatOutcome,
 		}
 		log.Info("chat ordering on", "model", cfg.AnthropicModel)
 	} else {
@@ -150,11 +174,22 @@ func run(log *slog.Logger) error {
 			PromptPayID:       cfg.PromptPayID,
 			PayWithin:         cfg.PendingPaymentTTL,
 			Chat:              httpChat(chat),
+			Metrics:           metrics,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second, // the SSE handler lifts this for its own stream
 		IdleTimeout:       120 * time.Second,
+	}
+
+	metrics.RegisterQueues(
+		func() int { return len(webhookEvents) }, func() int { return cap(webhookEvents) },
+		hub.Dropped, hub.Subscribers)
+	if metrics != nil {
+		g.Go(func() error {
+			log.Info("metrics listening", "addr", cfg.MetricsAddr)
+			return metrics.Serve(gctx, cfg.MetricsAddr)
+		})
 	}
 
 	g.Go(func() error { hub.Run(gctx); return nil })
@@ -185,4 +220,26 @@ func run(log *slog.Logger) error {
 	err = g.Wait()
 	log.Info("all goroutines stopped")
 	return err
+}
+
+// healthcheck asks the local server's /healthz (which pings the database) and
+// returns the process exit code for Docker: 0 healthy, 1 not.
+func healthcheck() int {
+	addr := os.Getenv("HTTP_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+	c := http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get("http://" + addr + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
 }

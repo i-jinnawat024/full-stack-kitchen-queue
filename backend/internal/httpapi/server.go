@@ -10,6 +10,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"lineorder/internal/line"
+	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
 	"lineorder/internal/service"
 	"lineorder/internal/store"
@@ -29,7 +30,8 @@ type Deps struct {
 	Log               *slog.Logger
 	WebDir            string // built frontend to serve; empty in dev (Vite serves it)
 
-	Chat ChatReplier // nil: ordering by chat message is off
+	Chat    ChatReplier  // nil: ordering by chat message is off
+	Metrics *obs.Metrics // nil: no metrics
 
 	PromptPayID string        // empty: PromptPay is off
 	PayWithin   time.Duration // deadline for a PromptPay transfer
@@ -103,7 +105,11 @@ func (a *api) healthz(w http.ResponseWriter, r *http.Request) {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	code   string // API error code, set by writeError, for http_errors_total
 }
+
+// setErrCode lets writeError tell the middleware which API error this was.
+func (s *statusRecorder) setErrCode(code string) { s.code = code }
 
 func (s *statusRecorder) WriteHeader(code int) {
 	s.status = code
@@ -123,9 +129,33 @@ func (a *api) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w}
+		finished := false
+		// Deferred so a panicking handler is still counted (as the 500 the
+		// recoverer above is about to send).
+		defer func() {
+			status := rec.status
+			if !finished {
+				status = http.StatusInternalServerError
+			} else if status == 0 {
+				status = http.StatusOK
+			}
+			elapsed := time.Since(start)
+			// r.Pattern was filled in by the mux while routing: "GET /api/orders/{id}",
+			// not the raw path, so the label set stays small.
+			route := r.Pattern
+			if route != "GET /api/shop/stream" { // a stream lasts for hours; its duration says nothing
+				a.Metrics.ObserveHTTP(route, r.Method, status, elapsed)
+			}
+			if rec.code != "" {
+				a.Metrics.HTTPError(route, rec.code)
+			} else if status >= 500 {
+				a.Metrics.HTTPError(route, "internal")
+			}
+			a.Log.Info("http", "method", r.Method, "path", r.URL.Path, "status", status,
+				"ms", elapsed.Milliseconds())
+		}()
 		next.ServeHTTP(rec, r)
-		a.Log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status,
-			"ms", time.Since(start).Milliseconds())
+		finished = true
 	})
 }
 
