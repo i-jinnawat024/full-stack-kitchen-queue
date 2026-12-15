@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	"lineorder/internal/line"
 	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
@@ -44,15 +42,14 @@ type ChatReplier interface {
 
 type api struct {
 	Deps
-	loginLimiter *rate.Limiter
+	loginFails *failLimiter
 }
 
 func NewHandler(d Deps) http.Handler {
 	a := &api{
 		Deps: d,
-		// At most 1 PIN guess per second (bursts of 5) for the whole shop,
-		// which makes guessing a 4-6 digit PIN take days, not minutes.
-		loginLimiter: rate.NewLimiter(rate.Every(time.Second), 5),
+		// Wrong PIN guesses are limited per client address (see loginlimit.go).
+		loginFails: newFailLimiter(),
 	}
 
 	mux := http.NewServeMux()

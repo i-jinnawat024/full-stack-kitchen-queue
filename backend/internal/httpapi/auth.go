@@ -62,7 +62,11 @@ func (a *api) shop(h http.HandlerFunc) http.Handler {
 }
 
 func (a *api) shopLogin(w http.ResponseWriter, r *http.Request) {
-	if !a.loginLimiter.Allow() {
+	// Take a guess from this address's budget first; hand it back on success,
+	// so only wrong PINs count and the owner is never locked out by someone
+	// else guessing from another address.
+	refund, ok := a.loginFails.reserve(clientIP(r))
+	if !ok {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "ลองบ่อยเกินไป รอสักครู่")
 		return
 	}
@@ -79,6 +83,7 @@ func (a *api) shopLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong_pin", "PIN ไม่ถูกต้อง")
 		return
 	}
+	refund()
 	http.SetCookie(w, &http.Cookie{
 		Name:     shopCookie,
 		Value:    signSession(a.SessionSecret, time.Now().Add(sessionTTL)),

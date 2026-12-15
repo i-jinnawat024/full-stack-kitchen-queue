@@ -101,8 +101,8 @@ func Load() (Config, error) {
 	if c.LineLoginChannelID == "" {
 		missing = append(missing, "LINE_LOGIN_CHANNEL_ID")
 	}
-	if len(c.ShopPIN) < 4 {
-		missing = append(missing, "SHOP_PIN (at least 4 characters)")
+	if len(c.ShopPIN) < MinShopPINLength {
+		missing = append(missing, fmt.Sprintf("SHOP_PIN (at least %d characters: it can confirm payments, so it must not be guessable)", MinShopPINLength))
 	}
 	if len(c.SessionSecret) < 32 {
 		missing = append(missing, "SESSION_SECRET (at least 32 characters)")
@@ -112,6 +112,10 @@ func Load() (Config, error) {
 	}
 	return c, nil
 }
+
+// MinShopPINLength is the shortest SHOP_PIN accepted outside dev mode. Four
+// digits are only 10,000 guesses; eight mixed letters and digits are not.
+const MinShopPINLength = 8
 
 func env(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
