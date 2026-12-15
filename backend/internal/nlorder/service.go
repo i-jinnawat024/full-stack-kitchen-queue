@@ -44,6 +44,9 @@ type Service struct {
 	// as a friend can chat with it.
 	PerUser *UserLimiter
 	Global  *rate.Limiter
+
+	// OnOutcome, if set, is told how each message ended (see reply).
+	OnOutcome func(outcome string)
 }
 
 func (s *Service) now() time.Time {
@@ -59,29 +62,40 @@ func (s *Service) fallback(lead string) string {
 
 // Reply is called for each text message a customer sends.
 func (s *Service) Reply(ctx context.Context, userID, text string) string {
+	reply, outcome := s.reply(ctx, userID, text)
+	if s.OnOutcome != nil {
+		s.OnOutcome(outcome)
+	}
+	return reply
+}
+
+// reply returns the text to send and how it ended: draft, no_order, empty,
+// too_long, rate_limited, model_error or error. The outcome feeds a metric,
+// so a model outage or a flood of rate-limited chats is visible, not silent.
+func (s *Service) reply(ctx context.Context, userID, text string) (string, string) {
 	text = strings.TrimSpace(text)
 	switch {
 	case text == "":
-		return s.fallback("สั่งอาหารได้เลยครับ")
+		return s.fallback("สั่งอาหารได้เลยครับ"), "empty"
 	case utf8.RuneCountInString(text) > MaxTextRunes:
-		return s.fallback("ข้อความยาวเกินไปครับ ลองพิมพ์สั้นๆ เช่น \"กะเพราหมูกรอบ 2 ชาไทยเย็น 1 รับ 12:15\" หรือเลือกจากเมนู")
+		return s.fallback("ข้อความยาวเกินไปครับ ลองพิมพ์สั้นๆ เช่น \"กะเพราหมูกรอบ 2 ชาไทยเย็น 1 รับ 12:15\" หรือเลือกจากเมนู"), "too_long"
 	case !s.PerUser.Allow(userID):
-		return s.fallback("ส่งข้อความถี่เกินไปครับ รอสักครู่แล้วลองใหม่ หรือเลือกจากเมนู")
+		return s.fallback("ส่งข้อความถี่เกินไปครับ รอสักครู่แล้วลองใหม่ หรือเลือกจากเมนู"), "rate_limited"
 	case s.Global != nil && !s.Global.Allow():
-		return s.fallback("ตอนนี้มีคนสั่งเยอะมากครับ ขออภัย เลือกจากเมนูได้เลย")
+		return s.fallback("ตอนนี้มีคนสั่งเยอะมากครับ ขออภัย เลือกจากเมนูได้เลย"), "rate_limited"
 	}
 
 	menu, err := s.Menu.ListMenu(ctx, true)
 	if err != nil {
 		s.Log.Error("chat order: load menu", "err", err)
-		return s.fallback("ขออภัย ระบบขัดข้องชั่วคราวครับ")
+		return s.fallback("ขออภัย ระบบขัดข้องชั่วคราวครับ"), "error"
 	}
 
 	raw, err := s.Extractor.Extract(ctx, text, menu, s.now())
 	if err != nil {
 		// Nothing about the customer's text goes into the log, only the error.
 		s.Log.Warn("chat order: model failed", "err", err)
-		return s.fallback("ขออภัย อ่านข้อความนี้ไม่ได้ในตอนนี้ครับ")
+		return s.fallback("ขออภัย อ่านข้อความนี้ไม่ได้ในตอนนี้ครับ"), "model_error"
 	}
 
 	res := Resolve(raw, menu)
@@ -90,15 +104,15 @@ func (s *Service) Reply(ctx context.Context, userID, text string) string {
 		if len(res.Issues) > 0 {
 			lead += "\n⚠️ " + strings.Join(res.Issues, "\n⚠️ ")
 		}
-		return s.fallback(lead)
+		return s.fallback(lead), "no_order"
 	}
 
 	d, err := s.Drafts.CreateDraft(ctx, userID, res.Draft)
 	if err != nil {
 		s.Log.Error("chat order: save draft", "err", err)
-		return s.fallback("ขออภัย ระบบขัดข้องชั่วคราวครับ")
+		return s.fallback("ขออภัย ระบบขัดข้องชั่วคราวครับ"), "error"
 	}
-	return FormatReply(d, res.Issues, menu, s.LiffURL+"?draft="+d.ID)
+	return FormatReply(d, res.Issues, menu, s.LiffURL+"?draft="+d.ID), "draft"
 }
 
 // FormatReply is the summary the customer sees before opening the link.

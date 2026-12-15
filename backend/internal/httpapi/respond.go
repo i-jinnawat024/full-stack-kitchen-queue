@@ -24,6 +24,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
+	if rec, ok := w.(interface{ setErrCode(string) }); ok {
+		rec.setErrCode(code)
+	}
 	var b errorBody
 	b.Error.Code, b.Error.Message = code, msg
 	writeJSON(w, status, b)
