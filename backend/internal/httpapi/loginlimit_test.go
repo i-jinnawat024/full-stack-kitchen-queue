@@ -71,6 +71,55 @@ func TestClientIPUsesLastForwardedEntry(t *testing.T) {
 	}
 }
 
+func TestClientIPNormalisesAddresses(t *testing.T) {
+	cases := []struct {
+		name, xff, remote, want string
+	}{
+		{"ipv4 from proxy header", "203.0.113.9", "172.18.0.5:1", "203.0.113.9"},
+		{"ipv4 spaces around entry", "6.6.6.6,  203.0.113.9 ", "172.18.0.5:1", "203.0.113.9"},
+		{"ipv6 counted per /64", "2001:db8:1:2:aaaa:bbbb:cccc:dddd", "172.18.0.5:1", "2001:db8:1:2::/64"},
+		{"another address in the same /64", "2001:db8:1:2:1111:2222:3333:4444", "172.18.0.5:1", "2001:db8:1:2::/64"},
+		{"a different /64 is a different key", "2001:db8:1:3::1", "172.18.0.5:1", "2001:db8:1:3::/64"},
+		{"ipv4-mapped counts as ipv4", "::ffff:203.0.113.9", "172.18.0.5:1", "203.0.113.9"},
+		{"zone is dropped", "fe80::1%eth0", "172.18.0.5:1", "fe80::/64"},
+		{"garbage header falls back to the connection", "not-an-ip", "172.18.0.5:41234", "172.18.0.5"},
+		{"empty last entry falls back to the connection", "203.0.113.9,", "172.18.0.5:41234", "172.18.0.5"},
+		{"no header, ipv6 connection", "", "[2001:db8:1:2::9]:5000", "2001:db8:1:2::/64"},
+		{"no header, unparsable connection", "", "weird", "weird"},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest("POST", "/", nil)
+		r.RemoteAddr = c.remote
+		if c.xff != "" {
+			r.Header.Set("X-Forwarded-For", c.xff)
+		}
+		if got := clientIP(r); got != c.want {
+			t.Errorf("%s: clientIP = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestShopLoginSharesBudgetAcrossAnIPv6Prefix(t *testing.T) {
+	a := &api{
+		Deps:       Deps{ShopPIN: "correct-pin-9", SessionSecret: []byte("0123456789abcdef0123456789abcdef")},
+		loginFails: newFailLimiter(),
+	}
+	// Five wrong guesses, each from a different address inside one /64...
+	for i := 0; i < failBurst; i++ {
+		w := httptest.NewRecorder()
+		a.shopLogin(w, loginReq("2001:db8:1:2::"+strconv.Itoa(i+1), "wrong"+strconv.Itoa(i)))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("guess %d: got %d, want 401", i+1, w.Code)
+		}
+	}
+	// ...use up the budget of the whole /64, whichever address comes next.
+	w := httptest.NewRecorder()
+	a.shopLogin(w, loginReq("2001:db8:1:2:ffff::1", "wrong-again"))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("switching address inside the /64 reset the budget: got %d, want 429", w.Code)
+	}
+}
+
 func loginReq(ip, pin string) *http.Request {
 	r := httptest.NewRequest("POST", "/api/shop/login", strings.NewReader(`{"pin":"`+pin+`"}`))
 	r.Header.Set("Content-Type", "application/json")

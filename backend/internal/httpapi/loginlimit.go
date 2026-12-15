@@ -1,8 +1,8 @@
 package httpapi
 
 import (
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -12,9 +12,11 @@ import (
 
 // Wrong-PIN budget per client address: a burst of failBurst guesses, then one
 // more every failEvery. A successful login costs nothing, so an attacker who
-// burns their own budget never locks the owner out (the owner comes from a
-// different address). With an 8+ character PIN that is years of guessing per
-// address, not hours.
+// burns their own budget does not lock out an owner on a different address.
+// Someone sharing the owner's address (a customer on the shop Wi-Fi, one NAT)
+// does: while they keep guessing, the owner's login from that address gets 429
+// too. With an 8+ character PIN that is years of guessing per address, not
+// hours. IPv6 clients are counted per /64, not per single address.
 const (
 	failBurst = 5
 	failEvery = 12 * time.Second
@@ -85,20 +87,36 @@ func (f *failLimiter) sweep(now time.Time) {
 	}
 }
 
-// clientIP is the address to rate limit by. Behind Caddy (the only thing that
+// clientIP is the key to rate limit by. Behind Caddy (the only thing that
 // reaches the app in production) the last X-Forwarded-For entry is the one
-// Caddy itself appended, so it cannot be forged by the client; earlier entries
-// can. With no header the connection's own address is used.
+// Caddy itself set, so the client cannot forge it; earlier entries can. A
+// value that is not an IP address is ignored and the connection's own address
+// is used instead. This trusts the header, so it is only right while the app is
+// reachable through Caddy alone: behind a CDN or a second proxy, or with the
+// port exposed, every client would share one budget or could pick its own.
+//
+// An IPv6 customer usually owns a whole /64 and can switch addresses inside it
+// for free, so IPv6 is counted per /64. An IPv4-mapped IPv6 address counts as
+// the IPv4 address it wraps.
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-			return ip
+		if a, err := netip.ParseAddr(strings.TrimSpace(parts[len(parts)-1])); err == nil {
+			return limitKey(a)
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return limitKey(ap.Addr())
 	}
-	return host
+	return r.RemoteAddr
+}
+
+func limitKey(a netip.Addr) string {
+	a = a.Unmap().WithZone("")
+	if a.Is6() {
+		if p, err := a.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return a.String()
 }

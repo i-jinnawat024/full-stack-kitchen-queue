@@ -313,7 +313,7 @@ function PinLogin({ onDone }: { onDone: () => void }) {
       <h1>จอครัว</h1>
       <input
         type="password"
-        inputMode="numeric"
+        inputMode="text" // the PIN has letters too (at least 8 characters), so not a number pad
         autoFocus
         placeholder="PIN ร้าน"
         value={pin}
