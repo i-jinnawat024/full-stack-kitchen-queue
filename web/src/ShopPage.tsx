@@ -1,27 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, baht, clock, dayPrefix, minuteToClock, timeOf, type Order, type ShopSettings, type ShopSlot, type Status } from './api'
+import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, type Order, type ShopStatus, type Status } from './api'
 import MenuAdmin from './MenuAdmin'
+import { Confirm, Lines, Switch, type Question } from './ui'
 
-type Tab = 'orders' | 'slots' | 'menu'
-
-const COLUMNS: { title: string; statuses: Status[] }[] = [
-  { title: 'รอทำ', statuses: ['CONFIRMED'] },
-  { title: 'กำลังทำ', statuses: ['PREPARING'] },
-  { title: 'รอลูกค้ารับ', statuses: ['READY'] },
-]
-
-const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
-  CONFIRMED: { to: 'PREPARING', label: 'เริ่มทำ' },
-  PREPARING: { to: 'READY', label: 'เสร็จแล้ว' },
-  READY: { to: 'PICKED_UP', label: 'ลูกค้ารับแล้ว' },
-}
+const TABS = [
+  ['kitchen', 'ครัว'],
+  ['menu', 'เมนู'],
+  ['shop', 'ร้าน'],
+] as const
 
 const RING_EVERY_MS = 4_000
 const POLL_MS = 15_000
 // No successful refresh for this long: the board may be missing orders.
 const STALE_MS = 45_000
+// Waiting longer than this shows in red.
+const LONG_WAIT_MIN = 20
 
-const isUnseen = (o: Order) => !o.seen_at && (o.status === 'CONFIRMED' || o.status === 'PENDING_PAYMENT')
+/** Nobody in the shop has reacted to it yet. */
+const isNew = (o: Order) => o.status === 'CONFIRMED' || (o.status === 'PENDING_PAYMENT' && !o.seen_at)
 
 // Browsers keep sound off until someone touches the page, and that includes
 // every reload of a screen that is still logged in.
@@ -40,6 +36,17 @@ function beep() {
     osc.start(ctx.currentTime + at)
     osc.stop(ctx.currentTime + at + 0.15)
   }
+}
+
+const MUTED_KEY = 'kitchen-muted'
+/** The shop's choice for this device only, kept across reloads. */
+function useMuted() {
+  const [muted, setMuted] = useState(() => localStorage.getItem(MUTED_KEY) === '1')
+  const change = (m: boolean) => {
+    localStorage.setItem(MUTED_KEY, m ? '1' : '0')
+    setMuted(m)
+  }
+  return [muted, change] as const
 }
 
 /** Whether sound can play right now. Any tap on the page turns it on. */
@@ -90,18 +97,19 @@ function useWakeLock(active: boolean) {
 
 export default function ShopPage() {
   const [authed, setAuthed] = useState<boolean | null>(null)
-  const [tab, setTab] = useState<Tab>('orders')
-  const [col, setCol] = useState(0) // phones show one column at a time
+  const [tab, setTab] = useState<(typeof TABS)[number][0]>('kitchen')
+  const [side, setSide] = useState<'cook' | 'ready'>('cook') // phones show one half at a time
   const [orders, setOrders] = useState<Order[]>([])
-  const [settings, setSettings] = useState<ShopSettings | null>(null)
-  const [slots, setSlots] = useState<ShopSlot[]>([])
+  const [shop, setShop] = useState<ShopStatus | null>(null)
   const [live, setLive] = useState(false)
   const [error, setError] = useState('')
+  const [asking, setAsking] = useState<Question | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const [lastSync, setLastSync] = useState(() => Date.now())
   const busy = useRef(new Set<string>())
   const loadSeq = useRef(0)
   const soundOn = useSoundOn()
+  const [muted, setMuted] = useMuted()
   useWakeLock(authed === true)
 
   const loadOrders = useCallback(async () => {
@@ -119,14 +127,9 @@ export default function ShopPage() {
       // which also clears itself once a refresh works again.
     }
   }, [])
-
-  // Pause switch, capacity and how full each slot is. Cheap, so it reloads on
-  // every event: a new order changes a slot's load.
-  const loadSettings = useCallback(async () => {
+  const loadShop = useCallback(async () => {
     try {
-      const r = await api.shopSettings()
-      setSettings(r.settings)
-      setSlots(r.slots)
+      setShop(await api.shopSettings())
     } catch {
       // the orders request already reports auth/network problems
     }
@@ -136,332 +139,375 @@ export default function ShopPage() {
     loadOrders()
   }, [loadOrders])
 
-  // Live updates. The stream only says "something changed"; we always
+  // Live updates. The connection only says "something changed"; we always
   // reload the full list from the API, which is the source of truth. That
   // makes a dropped event or a reconnect harmless: nothing can be missed.
   useEffect(() => {
     if (!authed) return
-    let es: EventSource
+    let ws: WebSocket
+    let stopped = false
     let retry: ReturnType<typeof setTimeout> | undefined
     const connect = () => {
-      es = new EventSource('/api/shop/stream')
-      es.onopen = () => {
+      ws = new WebSocket(`${location.origin.replace('http', 'ws')}/api/shop/stream`)
+      ws.onopen = () => {
         setLive(true)
         loadOrders() // catch up on anything that happened while disconnected
-        loadSettings()
+        loadShop()
       }
-      es.onerror = () => {
-        setLive(false)
-        // EventSource reconnects by itself after a dropped connection, but
-        // gives up for good on an HTTP error (a 502 while the app restarts).
-        if (es.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000)
-      }
-      es.addEventListener('order', () => {
+      ws.onmessage = (e) => {
+        if (e.data !== 'changed') return // the answer to a ping
         loadOrders()
-        loadSettings()
-      })
+        loadShop()
+      }
+      ws.onclose = () => {
+        if (stopped) return
+        setLive(false)
+        retry = setTimeout(connect, 3000)
+      }
     }
     connect()
-    // Safety net in case the stream silently dies behind some proxy.
+    // Safety net in case the stream silently dies. The ping keeps an idle
+    // connection from being cut.
     const poll = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send('ping')
       loadOrders()
-      loadSettings()
+      loadShop()
     }, POLL_MS)
     const clock = setInterval(() => setNow(Date.now()), 5_000)
     return () => {
-      es.close()
+      stopped = true
+      ws.close()
       clearTimeout(retry)
       clearInterval(poll)
       clearInterval(clock)
     }
-  }, [authed, loadOrders, loadSettings])
+  }, [authed, loadOrders, loadShop])
 
-  // Ring until someone acknowledges. It follows the list, not the event, so an
-  // order that arrived while the screen was offline or reloading rings too.
-  const unseenOrders = orders.filter(isUnseen)
-  const unseen = unseenOrders.length
+  // Ring until someone reacts. It follows the list, not the event, so an order
+  // that arrived while the screen was offline or reloading rings too.
+  const fresh = orders.filter(isNew)
   const stale = authed === true && now - lastSync > STALE_MS
-  const ringing = authed === true && (unseen > 0 || stale)
+  const ringing = authed === true && (fresh.length > 0 || stale)
   useEffect(() => {
-    if (!ringing) return
+    if (!ringing || muted) return
     beep()
     const t = setInterval(beep, RING_EVERY_MS)
     return () => clearInterval(t)
-  }, [ringing, soundOn])
+  }, [ringing, soundOn, muted])
 
-  async function markSeen(o: Order) {
+  /** Runs one action on an order, ignoring double taps, then shows what the server has. */
+  async function act(o: Order, action: () => Promise<Order>) {
+    if (busy.current.has(o.id)) return
+    busy.current.add(o.id)
+    setError('')
     try {
-      const updated = await api.shopMarkSeen(o.id)
+      const updated = await action()
+      loadSeq.current++ // a list requested before this change is out of date
       setOrders((list) => list.map((x) => (x.id === o.id ? updated : x)))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    }
-    loadOrders()
-  }
-
-  async function move(o: Order, to: Status) {
-    if (busy.current.has(o.id)) return // ignore double taps on a busy card
-    if (to === 'CANCELLED' && !confirm(`ยกเลิกออเดอร์ #${o.order_no}? ลูกค้าจะได้รับแจ้งทาง LINE`)) return
-    // From here the kitchen starts cooking, so make sure the money is really in.
-    if (o.status === 'PENDING_PAYMENT' && to === 'CONFIRMED' && !confirm(`ได้รับเงิน ${baht(o.total_satang)} ของออเดอร์ #${o.order_no} แล้วใช่ไหม?`)) return
-    busy.current.add(o.id)
-    try {
-      await api.shopSetStatus(o.id, to)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(errorText(e))
     } finally {
       busy.current.delete(o.id)
       loadOrders()
     }
   }
+  const move = (o: Order, to: Status) => act(o, () => api.shopSetStatus(o.id, to))
+  const seen = (o: Order) => act(o, () => api.shopMarkSeen(o.id))
+  const askCancel = (o: Order) =>
+    setAsking({
+      title: `ยกเลิกคิว ${o.order_no}?`,
+      detail: `ร้านจะส่งไลน์บอกลูกค้าว่ายกเลิก${o.paid_at ? ' และร้านต้องคืนเงินให้ลูกค้าเอง' : ''}`,
+      yes: 'ยกเลิกคิว',
+      no: 'ทำต่อ',
+      danger: true,
+      run: () => move(o, 'CANCELLED'),
+    })
+  // From here the kitchen starts cooking, so make sure the money is really in.
+  const askPaid = (o: Order) =>
+    setAsking({
+      title: `เงินคิว ${o.order_no} เข้าแล้ว?`,
+      detail: `ดูในแอปธนาคารของร้านว่ามียอด ${baht(o.total_satang)} เข้าจริง อย่าดูจากสลิปอย่างเดียว`,
+      yes: 'เงินเข้าแล้ว เริ่มทำ',
+      no: 'ยังไม่เข้า',
+      run: () => move(o, 'PREPARING'),
+    })
 
-  async function changeSettings(patch: { accepting_orders?: boolean; slot_capacity?: number }) {
+  async function changeShop(patch: Parameters<typeof api.shopUpdateSettings>[0]) {
+    setError('')
     try {
-      setSettings(await api.shopUpdateSettings(patch))
-      loadSettings() // refresh the per-slot remaining numbers
+      setShop(await api.shopUpdateSettings(patch))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(errorText(e))
     }
   }
 
-  const seen = orders.filter((o) => !isUnseen(o))
-  const unpaidOrders = seen.filter((o) => o.status === 'PENDING_PAYMENT')
-  const columns = COLUMNS.map((c) => ({ title: c.title, list: seen.filter((o) => c.statuses.includes(o.status)) }))
-  // Portions still to finish, per dish, so the cook can fire several at once.
-  const portions = new Map<string, number>()
-  for (const o of [...columns[0].list, ...columns[1].list]) {
-    for (const it of o.items) portions.set(it.name, (portions.get(it.name) ?? 0) + it.qty)
-  }
-  const toCook = [...portions].sort((a, b) => b[1] - a[1])
+  if (authed === null) return <div className="blank">กำลังโหลด…</div>
+  if (!authed) return <PinLogin onDone={loadOrders} />
 
-  if (authed === null) return <div className="center muted">กำลังโหลด…</div>
-  if (!authed) return <PinLogin onDone={() => loadOrders()} />
+  const unpaid = orders.filter((o) => o.status === 'PENDING_PAYMENT' && o.seen_at)
+  const cooking = orders.filter((o) => o.status === 'PREPARING')
+  const ready = orders.filter((o) => o.status === 'READY')
+  // Portions still to cook, per dish, so the cook can fire several at once.
+  const portions = new Map<string, number>()
+  for (const it of cooking.flatMap((o) => o.items)) portions.set(it.name, (portions.get(it.name) ?? 0) + it.qty)
 
   return (
-    <div className="shop">
-      <header className="topbar">
-        <h1>{clock(new Date(now).toISOString())}</h1>
-        <nav className="tabs">
-          <button className={tab === 'orders' ? 'on' : ''} onClick={() => setTab('orders')}>
-            ออเดอร์
-          </button>
-          <button className={tab === 'slots' ? 'on' : ''} onClick={() => setTab('slots')}>
-            ช่วงเวลา
-          </button>
-          <button className={tab === 'menu' ? 'on' : ''} onClick={() => setTab('menu')}>
-            เมนู
-          </button>
+    <main className="shop">
+      <header className="bar">
+        <span className="time">{clock(new Date(now).toISOString())}</span>
+        <nav>
+          {TABS.map(([key, label]) => (
+            <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => setTab(key)}>
+              {label}
+            </button>
+          ))}
         </nav>
-        {settings && (
-          <button
-            className={settings.accepting_orders ? 'secondary' : 'primary'}
-            onClick={() => changeSettings({ accepting_orders: !settings.accepting_orders })}
-          >
-            {settings.accepting_orders ? 'หยุดรับออเดอร์' : 'เปิดรับออเดอร์'}
-          </button>
-        )}
-        <span className={`badge ${live ? 'ok' : 'warn'}`}>{live ? 'ออนไลน์' : 'กำลังเชื่อมต่อ…'}</span>
+        <span className={`link-state ${live ? '' : 'off'}`}>{live ? 'เชื่อมต่ออยู่' : 'กำลังเชื่อมต่อ…'}</span>
       </header>
 
-      {error && (
-        <div className="alert" onClick={() => setError('')}>
-          {error}
+      {muted && (
+        <div className="notice split">
+          <span>ปิดเสียงเตือนอยู่ ออเดอร์ใหม่จะขึ้นจอโดยไม่มีเสียง</span>
+          <button className="main" onClick={() => setMuted(false)}>
+            เปิดเสียง
+          </button>
         </div>
       )}
-
-      {!soundOn && (
-        <button className="sound-off">เสียงเตือนปิดอยู่ แตะที่นี่เพื่อเปิดเสียง</button>
-      )}
-
+      {!muted && !soundOn && <button className="notice loud">เสียงเตือนยังปิดอยู่ แตะตรงนี้เพื่อเปิดเสียง</button>}
       {stale && (
-        <div className="alert">
-          จอนี้ไม่ได้อัปเดตตั้งแต่ {timeOf(new Date(lastSync).toISOString())} อาจมีออเดอร์ใหม่ที่ยังไม่ขึ้น ตรวจอินเทอร์เน็ตของเครื่องนี้
+        <p className="notice bad" role="alert">
+          จอนี้หยุดอัปเดตตั้งแต่ {clock(new Date(lastSync).toISOString())} อาจมีออเดอร์ที่ยังไม่ขึ้น ตรวจอินเทอร์เน็ตของเครื่องนี้
+        </p>
+      )}
+      {shop && !shop.accepting_orders && (
+        <div className="notice split">
+          <span>หยุดรับออเดอร์อยู่ ลูกค้าสั่งเพิ่มไม่ได้</span>
+          <button className="main" onClick={() => changeShop({ accepting_orders: true })}>
+            เปิดรับออเดอร์
+          </button>
         </div>
       )}
-
-      {unseen > 0 && tab !== 'orders' && (
-        <button className="sound-off" onClick={() => setTab('orders')}>
-          มีออเดอร์ใหม่ {unseen} รายการ แตะเพื่อดู
+      {error && (
+        <p className="notice bad" role="alert">
+          {error}
+        </p>
+      )}
+      {fresh.length > 0 && tab !== 'kitchen' && (
+        <button className="notice loud" onClick={() => setTab('kitchen')}>
+          มีออเดอร์ใหม่ {fresh.length} คิว แตะเพื่อดู
         </button>
       )}
 
-      {settings && !settings.accepting_orders && (
-        <div className="paused">หยุดรับออเดอร์อยู่ ลูกค้าสั่งเพิ่มไม่ได้ (ออเดอร์ที่รับไว้แล้วยังอยู่ครบ)</div>
-      )}
-
-      {tab === 'orders' ? (
+      {tab === 'menu' && <MenuAdmin />}
+      {tab === 'shop' && shop && <ShopSettings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} />}
+      {tab === 'kitchen' && (
         <>
-          {/* Nobody has acknowledged these yet. They sit above everything and ring. */}
-          {unseenOrders.length > 0 && (
-            <section className="incoming" aria-live="assertive">
-              <h2>ออเดอร์ใหม่ {unseenOrders.length} รายการ</h2>
-              <div className="ticket-grid">
-                {unseenOrders.map((o) => (
-                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
+          {fresh.length > 0 && (
+            <section className="fresh" aria-live="assertive">
+              <h2>ออเดอร์ใหม่ {fresh.length} คิว</h2>
+              <div className="tickets">
+                {fresh.map((o) => (
+                  <Ticket key={o.id} order={o} now={now} onCancel={askCancel}>
+                    {o.status === 'CONFIRMED' ? (
+                      <button className="main big" onClick={() => move(o, 'PREPARING')}>
+                        รับออเดอร์
+                      </button>
+                    ) : (
+                      <button className="main big" onClick={() => seen(o)}>
+                        รับทราบ รอเงินเข้า
+                      </button>
+                    )}
+                  </Ticket>
                 ))}
               </div>
             </section>
           )}
-          {/* PromptPay orders wait here until the shop sees the money. They
-              cannot be started, so they never mix with the cooking board. */}
-          {unpaidOrders.length > 0 && (
-            <section className="pending-strip">
-              <h2>
-                รอเงินเข้า <span className="count">{unpaidOrders.length}</span>
-              </h2>
-              <div className="ticket-grid">
-                {unpaidOrders.map((o) => (
-                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
-                ))}
-              </div>
+
+          {/* These cannot be started until the shop sees the money. */}
+          {unpaid.length > 0 && (
+            <section className="unpaid">
+              <h2>รอเงินเข้า {unpaid.length} คิว</h2>
+              {unpaid.map((o) => {
+                const left = Math.ceil((Date.parse(o.pay_by ?? '') - now) / 60_000)
+                return (
+                  <div key={o.id} className="slip">
+                    <strong className="no">{o.order_no}</strong>
+                    <span className="grow">
+                      {o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}
+                      <span className={left <= 2 ? 'urgent' : 'soft'}>{left > 0 ? `เหลือเวลาโอน ${left} นาที` : 'หมดเวลาโอนแล้ว'}</span>
+                    </span>
+                    <button className="text" onClick={() => askCancel(o)}>
+                      ยกเลิก
+                    </button>
+                    <button className="main" onClick={() => askPaid(o)}>
+                      เงินเข้าแล้ว {baht(o.total_satang)}
+                    </button>
+                  </div>
+                )
+              })}
             </section>
           )}
-          {toCook.length > 0 && (
-            <section className="to-cook" aria-label="ยอดรวมที่ต้องทำ">
-              <h2>ต้องทำรวม</h2>
-              <ul>
-                {toCook.map(([name, qty]) => (
-                  <li key={name}>
-                    <strong>{qty}</strong> {name}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          <div className="board-tabs">
-            {columns.map((c, i) => (
-              <button key={c.title} className={col === i ? 'on' : ''} aria-pressed={col === i} onClick={() => setCol(i)}>
-                {c.title} <span className="count">{c.list.length}</span>
-              </button>
-            ))}
+
+          <div className="halves">
+            <button aria-pressed={side === 'cook'} onClick={() => setSide('cook')}>
+              ต้องทำ {cooking.length}
+            </button>
+            <button aria-pressed={side === 'ready'} onClick={() => setSide('ready')}>
+              รอลูกค้ารับ {ready.length}
+            </button>
           </div>
-          <div className="board">
-            {columns.map((c, i) => (
-              <section key={c.title} className={`column ${col === i ? 'current' : ''}`}>
-                <h2>
-                  {c.title} <span className="count">{c.list.length}</span>
-                </h2>
-                {c.list.map((o) => (
-                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
+          <div className={`board show-${side}`}>
+            <section className="cook">
+              <h2>ต้องทำ {cooking.length} คิว</h2>
+              {cooking.length > 1 && (
+                <ul className="portions" aria-label="รวมทุกคิว">
+                  {[...portions].sort((a, b) => b[1] - a[1]).map(([name, qty]) => (
+                    <li key={name}>
+                      {name} <b>{qty}</b>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {cooking.length === 0 && <p className="empty">ยังไม่มีคิวที่ต้องทำ ออเดอร์ใหม่จะขึ้นที่นี่พร้อมเสียงเตือน</p>}
+              <div className="tickets">
+                {cooking.map((o) => (
+                  <Ticket key={o.id} order={o} now={now} onCancel={askCancel}>
+                    <button className="main done" onClick={() => move(o, 'READY')}>
+                      เสร็จแล้ว แจ้งลูกค้า
+                    </button>
+                  </Ticket>
                 ))}
-                {c.list.length === 0 && <p className="muted empty">ไม่มีออเดอร์</p>}
-              </section>
-            ))}
+              </div>
+            </section>
+            <section className="ready">
+              <h2>รอลูกค้ารับ {ready.length} คิว</h2>
+              {ready.length === 0 && <p className="empty">กด “เสร็จแล้ว” ในบิล ลูกค้าจะได้ไลน์และคิวจะย้ายมาที่นี่</p>}
+              {ready.map((o) => (
+                <article key={o.id} className="pickup">
+                  <strong className="no">{o.order_no}</strong>
+                  <div>
+                    <span>{o.payment_method === 'cash' ? `เก็บเงิน ${baht(o.total_satang)}` : 'จ่ายแล้ว'}</span>
+                    <Notice order={o} />
+                  </div>
+                  <button className="main" onClick={() => move(o, 'PICKED_UP')}>
+                    ลูกค้ารับแล้ว
+                  </button>
+                  <button className="text" onClick={() => move(o, 'PREPARING')}>
+                    ยังไม่เสร็จ
+                  </button>
+                </article>
+              ))}
+            </section>
           </div>
         </>
-      ) : tab === 'slots' ? (
-        settings && <SlotsPanel settings={settings} slots={slots} now={now} onCapacity={(n) => changeSettings({ slot_capacity: n })} />
-      ) : (
-        <MenuAdmin />
       )}
-    </div>
+      {asking && <Confirm question={asking} onClose={() => setAsking(null)} />}
+    </main>
   )
 }
 
-function TicketCard({
-  order: o,
-  now,
-  onMove,
-  onSeen,
-}: {
-  order: Order
-  now: number
-  onMove: (o: Order, to: Status) => void
-  onSeen: (o: Order) => void
-}) {
-  const unseen = isUnseen(o)
-  // Minutes until the customer arrives (negative = overdue).
-  const until = Math.round((new Date(o.pickup_at).getTime() - now) / 60_000)
-  const late = until < 0 && o.status !== 'READY'
-  const next = NEXT[o.status]
-  const unpaid = o.status === 'PENDING_PAYMENT'
-  const payLeft = o.pay_by ? Math.ceil((new Date(o.pay_by).getTime() - now) / 60_000) : 0
-  // Already acknowledged, only waiting for the money: one short row, so the
-  // cooking board below stays on screen.
-  if (unpaid && !unseen) {
-    return (
-      <article className="unpaid-row">
-        <details>
-          <summary>
-            <strong>#{o.order_no}</strong> รับ {clock(o.pickup_at)}
-            <br />
-            <span className={payLeft <= 2 ? 'danger-text' : 'muted'}>{payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาโอนแล้ว'}</span>
-          </summary>
-          <p>{o.items.map((it) => `${it.qty} ${it.name}${it.options.length ? ` (${it.options.join(', ')})` : ''}`).join(' · ')}</p>
-          {o.note && <p>บอกร้าน: {o.note}</p>}
-          <button className="link danger" onClick={() => onMove(o, 'CANCELLED')}>
-            ยกเลิกออเดอร์
-          </button>
-        </details>
-        <button className="primary" onClick={() => onMove(o, 'CONFIRMED')}>
-          เงินเข้าแล้ว {baht(o.total_satang)}
-        </button>
-      </article>
-    )
-  }
+/** Whether the customer has been told. If not, someone has to call the number out. */
+function Notice({ order: o }: { order: Order }) {
+  if (o.ready_notice === 'SENT') return <span className="soft">ส่งไลน์บอกลูกค้าแล้ว</span>
+  if (o.ready_notice === 'FAILED') return <span className="urgent">ส่งไลน์ไม่ได้ ต้องเรียกคิวเอง</span>
+  return <span className="soft">กำลังส่งไลน์…</span>
+}
 
-  const waited = Math.floor((now - new Date(o.created_at).getTime()) / 60_000)
+function Ticket({ order: o, now, onCancel, children }: { order: Order; now: number; onCancel: (o: Order) => void; children: React.ReactNode }) {
+  const waited = Math.max(0, Math.floor((now - Date.parse(o.created_at)) / 60_000))
+  const pay = o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : o.paid_at ? 'จ่ายแล้ว' : 'ยังไม่จ่าย'
   return (
-    <article className={`ticket status-${o.status} ${late ? 'late' : ''} ${unseen ? 'unseen' : ''}`}>
-      <header className="ticket-head">
-        <div>
-          <span className="ticket-time">{clock(o.pickup_at)}</span>
-          <span className={`ticket-left ${late ? 'danger-text' : 'muted'}`}>{untilText(o.pickup_at, until)}</span>
-        </div>
-        <span className="ticket-no">#{o.order_no}</span>
+    <article className={`ticket ${isNew(o) ? 'new' : ''}`}>
+      <header>
+        <strong className="no">{o.order_no}</strong>
+        <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>
       </header>
-      <ul className="order-items">
-        {o.items.map((it, i) => (
-          <li key={i}>
-            <span className="qty">{it.qty}</span>
-            <span>
-              {it.name}
-              {it.options.length > 0 && <span className="opts">{it.options.join(' · ')}</span>}
-            </span>
-          </li>
-        ))}
-      </ul>
-      {o.note && <div className="ticket-note">{o.note}</div>}
-      {unpaid && (
-        <div className="pay-line">
-          <span>โอนพร้อมเพย์</span>
-          <span className={payLeft <= 2 ? 'danger-text' : ''}>{payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาแล้ว'}</span>
-        </div>
-      )}
-      {unseen ? (
-        <button className="primary big" onClick={() => onSeen(o)}>
-          รับทราบ{waited > 0 && ` · รอมา ${waited} นาที`}
-        </button>
-      ) : (
-        <>
-          {next && (
-            <button className="primary big" onClick={() => onMove(o, next.to)}>
-              {next.label}
-            </button>
-          )}
-        </>
-      )}
-      <footer className="order-foot">
-        <span className="small muted">
-          {baht(o.total_satang)} · {o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : unpaid ? 'ยังไม่จ่าย' : 'จ่ายแล้ว'}
+      <Lines items={o.items} />
+      {o.note && <p className="note">{o.note}</p>}
+      <footer>
+        <span>
+          {baht(o.total_satang)} {pay}
         </span>
-        {o.status !== 'READY' && (
-          <button className="link danger" onClick={() => onMove(o, 'CANCELLED')}>
-            ยกเลิก
-          </button>
-        )}
+        <button className="text" onClick={() => onCancel(o)}>
+          ยกเลิก
+        </button>
       </footer>
+      {children}
     </article>
   )
 }
 
-/** "อีก 12 นาที", "เลย 1 ชม. 5 นาที", or the date for an order left from another day. */
-function untilText(pickupAt: string, minutes: number) {
-  const day = dayPrefix(pickupAt)
-  if (day) return minutes < 0 ? `ค้างจาก ${day}` : day
-  const m = Math.abs(minutes)
-  const span = m < 60 ? `${m} นาที` : `${Math.floor(m / 60)} ชม.${m % 60 ? ` ${m % 60} นาที` : ''}`
-  return minutes < 0 ? `เลย ${span}` : `อีก ${span}`
+const toMinute = (hhmm: string) => {
+  const [h, m] = hhmm.split(':').map(Number)
+  return h * 60 + m
+}
+
+function ShopSettings({
+  shop,
+  onChange,
+  muted,
+  onMute,
+}: {
+  shop: ShopStatus
+  onChange: (patch: Parameters<typeof api.shopUpdateSettings>[0]) => Promise<void>
+  muted: boolean
+  onMute: (muted: boolean) => void
+}) {
+  const [from, setFrom] = useState(minuteToClock(shop.open_minute))
+  const [to, setTo] = useState(minuteToClock(shop.close_minute))
+  const changed = from !== minuteToClock(shop.open_minute) || to !== minuteToClock(shop.close_minute)
+  return (
+    <div className="settings">
+      <section>
+        <div className="row">
+          <div>
+            <h2>รับออเดอร์</h2>
+            <p className="soft">ปิดไว้ก่อนเมื่อครัวทำไม่ทัน ออเดอร์ที่รับไว้แล้วยังอยู่ครบ</p>
+          </div>
+          <Switch on={shop.accepting_orders} label="รับออเดอร์" onChange={() => onChange({ accepting_orders: !shop.accepting_orders })} />
+        </div>
+      </section>
+      <section>
+        <h2>เวลาเปิดร้าน</h2>
+        <p className="soft">
+          ตอนนี้ {hoursText(shop)} นอกเวลานี้ลูกค้าดูเมนูได้แต่สั่งไม่ได้ ใส่เวลาเปิดกับปิดเท่ากันถ้ารับตลอดเวลา
+        </p>
+        <form
+          className="hours"
+          onSubmit={(e) => {
+            e.preventDefault()
+            onChange({ open_minute: toMinute(from), close_minute: toMinute(to) })
+          }}
+        >
+          <label>
+            เปิด
+            <input type="time" required value={from} onChange={(e) => setFrom(e.target.value)} />
+          </label>
+          <label>
+            ปิด
+            <input type="time" required value={to} onChange={(e) => setTo(e.target.value)} />
+          </label>
+          <button className="main" disabled={!changed}>
+            บันทึกเวลา
+          </button>
+        </form>
+      </section>
+      <section>
+        <div className="row">
+          <div>
+            <h2>เสียงเตือน</h2>
+            <p className="soft">ดังซ้ำจนกว่าจะกดรับออเดอร์ เปิดปิดเฉพาะเครื่องนี้</p>
+          </div>
+          <Switch on={!muted} label="เสียงเตือน" onChange={() => onMute(!muted)} />
+        </div>
+        {!muted && (
+          <button className="quiet try-sound" onClick={beep}>
+            ลองเสียง
+          </button>
+        )}
+      </section>
+    </div>
+  )
 }
 
 function PinLogin({ onDone }: { onDone: () => void }) {
@@ -474,76 +520,26 @@ function PinLogin({ onDone }: { onDone: () => void }) {
       await api.shopLogin(pin)
       onDone()
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setPin('')
+      setError(errorText(err))
     }
   }
   return (
-    <form className="pin" onSubmit={submit}>
-      <h1>จอครัว</h1>
-      <input
-        type="password"
-        inputMode="text" // the PIN has letters too (at least 8 characters), so not a number pad
-        autoFocus
-        placeholder="PIN ร้าน"
-        value={pin}
-        onChange={(e) => setPin(e.target.value)}
-      />
-      <button className="primary" type="submit">
-        เข้าสู่ระบบ
-      </button>
-      {error && <div className="alert">{error}</div>}
-    </form>
-  )
-}
-
-function SlotsPanel({
-  settings,
-  slots,
-  now,
-  onCapacity,
-}: {
-  settings: ShopSettings
-  slots: ShopSlot[]
-  now: number
-  onCapacity: (n: number) => void
-}) {
-  return (
-    <div className="slots-panel">
-      <div className="capacity">
-        <div>
-          <strong>ความจุต่อช่วง 15 นาที</strong>
-          <div className="muted small">
-            นับเป็น "หน่วยงานครัว" อาหาร 1 จาน = 1 หน่วย, เครื่องดื่มไม่นับ · ร้านเปิด{' '}
-            {minuteToClock(settings.open_minute)}–{minuteToClock(settings.close_minute)}
-          </div>
-        </div>
-        <div className="stepper">
-          <button disabled={settings.slot_capacity <= 1} onClick={() => onCapacity(settings.slot_capacity - 1)}>
-            −
-          </button>
-          <span>{settings.slot_capacity}</span>
-          <button disabled={settings.slot_capacity >= 100} onClick={() => onCapacity(settings.slot_capacity + 1)}>
-            +
-          </button>
-        </div>
-      </div>
-      <div className="slot-rows">
-        {slots.map((sl) => {
-          const past = new Date(sl.start).getTime() + 15 * 60_000 <= now
-          const pct = Math.min(100, Math.round((sl.load / Math.max(sl.capacity, 1)) * 100))
-          return (
-            <div key={sl.start} className={`slot-row ${past ? 'past' : ''}`}>
-              <span className="slot-time">{clock(sl.start)}</span>
-              <div className="bar">
-                <div className={`fill ${pct >= 100 ? 'full' : pct >= 70 ? 'busy' : ''}`} style={{ width: `${pct}%` }} />
-              </div>
-              <span className="slot-num">
-                {sl.load}/{sl.capacity}
-              </span>
-            </div>
-          )
-        })}
-      </div>
-    </div>
+    <main className="login">
+      <form onSubmit={submit}>
+        <h1>จอครัว</h1>
+        <label className="field">
+          <span>PIN ร้าน</span>
+          {/* The PIN has letters too, so not a number pad. */}
+          <input type="password" autoComplete="current-password" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
+        </label>
+        {error && (
+          <p className="urgent" role="alert">
+            {error}
+          </p>
+        )}
+        <button className="main big">เข้าจอครัว</button>
+      </form>
+    </main>
   )
 }

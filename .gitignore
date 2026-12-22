@@ -5,5 +5,7 @@ web/node_modules/
 web/dist/
 .DS_Store
 deploy/prod/.deploy-state
-deploy/trial/worker/wrangler.json
 .wrangler/
+cloudflare/node_modules/
+cloudflare/secrets.env
+cloudflare/.dev.vars

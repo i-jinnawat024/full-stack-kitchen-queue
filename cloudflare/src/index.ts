@@ -1,0 +1,334 @@
+// The Worker: HTTP, logins and input checks. The orders themselves live in the
+// Shop object (shop.ts), which handles one request at a time.
+import {
+  clientKey, cookieOf, OWNER_TTL, sameSecret, sessionCookie, sessionLeft, SHOP_TTL, signSession, type SessionKind,
+} from './auth'
+import { loadConfig, PAY_WITHIN_MS, type Config, type Env } from './config'
+import { DomainError, invalid, isStatus, notFound, type CartLine, type MenuInput, type Settings } from './domain'
+import { chatReply, reply, validSignature, verifyIdToken, type LineEvent } from './line'
+import { promptPayPayload } from './promptpay'
+import type { Result, ShopMethod } from './shop'
+import type { MyOrder, Order, Store } from './store'
+
+export { Shop } from './shop'
+
+interface Ctx {
+  req: Request
+  env: Env
+  cfg: Config
+  exec: ExecutionContext
+  id: string // {id} from the path
+  user: string // the customer's LINE user ID, on customer routes
+  headers: Headers // sent with the answer
+}
+type Handler = (c: Ctx) => Promise<Response>
+
+// ---- answers ----
+
+const json = (body: unknown, status = 200) => Response.json(body, { status })
+const noContent = () => new Response(null, { status: 204 })
+const fail = (status: number, code: string, message: string) => new DomainError(status, code, message)
+const badJson = () => fail(400, 'bad_json', 'ข้อมูลที่ส่งมาไม่ถูกต้อง')
+
+const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString())
+const orderJson = ({ line_user_id: _, ...o }: Omit<Order, 'ready_notice'>) => ({
+  ...o,
+  pay_by: iso(o.pay_by),
+  paid_at: iso(o.paid_at),
+  seen_at: iso(o.seen_at),
+  created_at: iso(o.created_at),
+  updated_at: iso(o.updated_at),
+})
+/** The customer's own view: with the PromptPay QR while the order waits for payment. */
+const customerJson = (cfg: Config, { ready_notice: _, ...o }: Omit<MyOrder, 'ahead'> & { ahead?: number }) => ({
+  ...orderJson(o),
+  ...(o.status === 'PENDING_PAYMENT' && cfg.promptPayId && { pay_qr: promptPayPayload(cfg.promptPayId, o.total_satang) }),
+})
+
+// ---- the shop object ----
+
+const shopStub = (env: Env) => env.SHOP.getByName('shop', { locationHint: 'apac' })
+
+/** Calls one method of the Store inside the shop object. A refusal is thrown here as the DomainError it was there. */
+async function shop<M extends ShopMethod>(c: Ctx, method: M, ...args: Parameters<Store[M]>): Promise<ReturnType<Store[M]>> {
+  const r = (await shopStub(c.env).call(method, args)) as Result
+  if ('refused' in r) throw fail(r.refused.status, r.refused.code, r.refused.message)
+  return r.ok as ReturnType<Store[M]>
+}
+
+// ---- input ----
+
+async function readBody(req: Request, limit: number): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for await (const chunk of req.body ?? []) {
+    size += chunk.byteLength
+    if (size > limit) throw badJson()
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks)
+}
+
+type Check = (v: unknown) => boolean
+const is = {
+  string: (v: unknown) => typeof v === 'string',
+  int: (v: unknown) => Number.isSafeInteger(v),
+  bool: (v: unknown) => typeof v === 'boolean',
+  strings: (v: unknown) => Array.isArray(v) && v.every(is.string),
+  ints: (v: unknown) => Array.isArray(v) && v.every(is.int),
+  objects: (shape: Record<string, Check>) => (v: unknown) => Array.isArray(v) && v.every((x) => fits(x, shape)),
+}
+/** Whether v has only these fields, each absent, null or right. Unknown ones are refused, so a typo shows up. */
+const fits = (v: unknown, shape: Record<string, Check>): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) &&
+  Object.entries(v).every(([k, x]) => Object.hasOwn(shape, k) && (x === null || shape[k](x)))
+
+async function input<T>(req: Request, shape: Record<string, Check>): Promise<{ [K in keyof T]?: T[K] | null }> {
+  let v: unknown
+  try {
+    v = JSON.parse(new TextDecoder().decode(await readBody(req, 64 * 1024)))
+  } catch {
+    throw badJson()
+  }
+  if (!fits(v, shape)) throw badJson()
+  return v as { [K in keyof T]?: T[K] | null }
+}
+
+const menuInput = async (req: Request): Promise<MenuInput> => {
+  const b = await input<MenuInput>(req, {
+    name: is.string, price_satang: is.int, options: is.strings, daily_limit: is.int,
+  })
+  return {
+    name: b.name ?? '', price_satang: b.price_satang ?? 0, options: b.options ?? [],
+    daily_limit: b.daily_limit ?? null,
+  }
+}
+const menuId = (c: Ctx) => {
+  if (!/^\d{1,15}$/.test(c.id)) throw notFound()
+  return Number(c.id)
+}
+
+// ---- who is asking ----
+
+const customer = (h: Handler): Handler => async (c) => {
+  c.user = await customerId(c)
+  if (!c.user) throw fail(401, 'unauthorized', 'กรุณาเปิดผ่าน LINE ใหม่อีกครั้ง')
+  return h(c)
+}
+async function customerId({ req, cfg }: Ctx): Promise<string> {
+  const devUser = req.headers.get('X-Dev-User')
+  if (cfg.dev && devUser) return `dev:${devUser}`
+  const token = /^Bearer (.+)$/.exec(req.headers.get('Authorization') ?? '')?.[1]
+  if (!token || !cfg.loginChannelId) return ''
+  try {
+    return (await verifyIdToken(token, cfg.loginChannelId)) ?? ''
+  } catch (e) {
+    console.error('verify LINE login', String(e))
+    return ''
+  }
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000)
+const left = ({ req, cfg }: Ctx, kind: SessionKind) =>
+  sessionLeft(cfg.sessionSecret, kind, cookieOf(req, `${kind}_session`), nowSec())
+const startSession = (c: Ctx, kind: SessionKind, ttl: number) =>
+  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionSecret, kind, nowSec() + ttl), ttl))
+
+const staff = (h: Handler): Handler => async (c) => {
+  const secs = left(c, 'shop')
+  if (!secs) throw fail(401, 'unauthorized', 'กรุณาใส่ PIN ร้าน')
+  // The kitchen screen asks all day. Renew it past half its life: it must
+  // never drop to the PIN page, silent, in the middle of a shift.
+  if (secs < SHOP_TTL / 2) startSession(c, 'shop', SHOP_TTL)
+  return h(c)
+}
+/** The owner's PIN on top of the shop session: staff should not change prices by accident. */
+const owner = (h: Handler): Handler => staff(async (c) => {
+  if (!left(c, 'owner')) throw fail(403, 'owner_required', 'กรุณาใส่ PIN เจ้าของร้าน')
+  return h(c)
+})
+
+const login = (kind: SessionKind, ttl: number): Handler => async (c) => {
+  // Separate budgets, so wrong owner PINs never lock the kitchen out.
+  const key = `${kind}:${clientKey(c.req)}`
+  const { pin } = await input<{ pin: string }>(c.req, { pin: is.string })
+  if (!(await shop(c, 'takeGuess', key))) throw fail(429, 'rate_limited', 'ลองบ่อยเกินไป รอสักครู่')
+  if (!sameSecret(pin ?? '', kind === 'shop' ? c.cfg.shopPin : c.cfg.ownerPin)) {
+    throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
+  }
+  await shop(c, 'refundGuess', key)
+  startSession(c, kind, ttl)
+  return noContent()
+}
+
+// ---- routes ----
+
+const createOrder: Handler = async (c) => {
+  // The page makes one key per cart. Sending it again (double tap, retry after
+  // a timeout) returns the first order instead of making another.
+  const key = c.req.headers.get('Idempotency-Key') ?? ''
+  if (key.length < 8 || key.length > 100) {
+    throw fail(400, 'idempotency_key', 'missing or bad Idempotency-Key header')
+  }
+  const b = await input<{
+    items: Partial<CartLine>[]; note: string; payment_method: string; expected_total_satang: number
+  }>(c.req, {
+    items: is.objects({ menu_item_id: is.int, qty: is.int, options: is.strings }),
+    note: is.string, payment_method: is.string, expected_total_satang: is.int,
+  })
+  const payment = b.payment_method || 'cash'
+  if (payment !== 'cash' && payment !== 'promptpay') throw invalid('วิธีชำระเงินไม่ถูกต้อง')
+  if (payment === 'promptpay' && !c.cfg.promptPayId) throw invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
+
+  const { order, created } = await shop(c, 'createOrder', {
+    userId: c.user, key, note: b.note ?? '', payment, payWithinMs: PAY_WITHIN_MS,
+    lines: (b.items ?? []).map((l) => ({ menu_item_id: l.menu_item_id ?? 0, qty: l.qty ?? 0, options: l.options ?? [] })),
+    expectedTotal: b.expected_total_satang ?? undefined,
+  })
+  return json(customerJson(c.cfg, order), created ? 201 : 200)
+}
+
+const webhook: Handler = async (c) => {
+  if (!c.cfg.channelSecret) throw fail(503, 'not_configured', 'LINE_CHANNEL_SECRET is not set')
+  const body = await readBody(c.req, 1024 * 1024)
+  if (!validSignature(c.cfg.channelSecret, body, c.req.headers.get('X-Line-Signature') ?? '')) {
+    throw fail(401, 'bad_signature', 'invalid signature')
+  }
+  let events: LineEvent[]
+  try {
+    events = (JSON.parse(new TextDecoder().decode(body)) as { events?: LineEvent[] }).events ?? []
+  } catch {
+    throw badJson()
+  }
+  // LINE gets its 200 at once; the answers go out afterwards.
+  c.exec.waitUntil(Promise.all(events.map((ev) => answerChat(c, ev))))
+  return new Response(null, { status: 200 })
+}
+async function answerChat(c: Ctx, ev: LineEvent) {
+  const text = chatReply(ev, c.cfg.liffUrl)
+  if (!text || !ev.replyToken) return
+  try {
+    // Remember the event first: a missed answer is better than a double one.
+    if (ev.webhookEventId && !(await shop(c, 'firstWebhookEvent', ev.webhookEventId))) return
+    if (c.cfg.accessToken) await reply(c.cfg.accessToken, ev.replyToken, text)
+    else console.log(`LINE reply (no token, not sent): ${text}`)
+  } catch (e) {
+    console.warn('LINE reply failed', String(e))
+  }
+}
+
+const routes: Record<string, Handler> = {
+  'GET /healthz': async (c) => {
+    await shop(c, 'settings') // proves the database answers
+    return json({ status: 'ok' })
+  },
+  'POST /webhook/line': webhook,
+
+  // Customers (LIFF page)
+  'GET /api/menu': async (c) => json({ items: await shop(c, 'menuForCustomers') }),
+  'GET /api/status': async (c) => json({
+    ...(await shop(c, 'shopStatus')),
+    payment_methods: c.cfg.promptPayId ? ['cash', 'promptpay'] : ['cash'],
+    pay_within_secs: PAY_WITHIN_MS / 1000,
+  }),
+  'POST /api/orders': customer(createOrder),
+  'GET /api/orders/mine': customer(async (c) =>
+    json({ orders: (await shop(c, 'ordersOf', c.user)).map((o) => customerJson(c.cfg, o)) })),
+  'GET /api/orders/{id}': customer(async (c) => {
+    const o = await shop(c, 'getOrder', c.id)
+    if (o.line_user_id !== c.user) throw notFound() // looks exactly like a missing order
+    return json(customerJson(c.cfg, o))
+  }),
+  'POST /api/orders/{id}/cancel': customer(async (c) =>
+    json(customerJson(c.cfg, await shop(c, 'transition', c.id, 'CANCELLED', { kind: 'customer', userId: c.user })))),
+
+  // Kitchen screen
+  'POST /api/shop/login': login('shop', SHOP_TTL),
+  'GET /api/shop/stream': staff(async (c) => {
+    if (c.req.headers.get('Upgrade') !== 'websocket') throw fail(426, 'websocket_only', 'expected a WebSocket')
+    return shopStub(c.env).fetch(c.req)
+  }),
+  'GET /api/shop/orders': staff(async (c) => json({ orders: (await shop(c, 'activeOrders')).map(orderJson) })),
+  'PATCH /api/shop/orders/{id}': staff(async (c) => {
+    const { status } = await input<{ status: string }>(c.req, { status: is.string })
+    if (!status || !isStatus(status)) throw fail(409, 'invalid_transition', 'ไม่รู้จักสถานะนี้')
+    return json(orderJson(await shop(c, 'transition', c.id, status, { kind: 'shop' })))
+  }),
+  'POST /api/shop/orders/{id}/seen': staff(async (c) => json(orderJson(await shop(c, 'markSeen', c.id)))),
+  'GET /api/shop/settings': staff(async (c) => json(await shop(c, 'shopStatus'))),
+  'PATCH /api/shop/settings': staff(async (c) => {
+    const b = await input<Settings>(c.req, { accepting_orders: is.bool, open_minute: is.int, close_minute: is.int })
+    const patch = Object.fromEntries(Object.entries(b).filter(([, v]) => v !== null)) as Partial<Settings>
+    if (Object.keys(patch).length === 0) throw invalid('nothing to change')
+    await shop(c, 'updateSettings', patch)
+    return json(await shop(c, 'shopStatus'))
+  }),
+  'GET /api/shop/menu': staff(async (c) =>
+    json({ items: await shop(c, 'menuForShop'), is_owner: left(c, 'owner') > 0 })),
+  'PATCH /api/shop/menu/{id}': staff(async (c) => {
+    const { is_available } = await input<{ is_available: boolean }>(c.req, { is_available: is.bool })
+    if (typeof is_available !== 'boolean') throw invalid('is_available is required')
+    return json(await shop(c, 'setAvailable', menuId(c), is_available))
+  }),
+
+  // Owner
+  'POST /api/shop/owner': staff(login('owner', OWNER_TTL)),
+  'DELETE /api/shop/owner': staff(async (c) => {
+    c.headers.append('Set-Cookie', sessionCookie(c.req, 'owner', '', 0))
+    return noContent()
+  }),
+  'POST /api/shop/menu': owner(async (c) => json(await shop(c, 'createMenuItem', await menuInput(c.req)), 201)),
+  'PUT /api/shop/menu/{id}': owner(async (c) =>
+    json(await shop(c, 'updateMenuItem', menuId(c), await menuInput(c.req)))),
+  'DELETE /api/shop/menu/{id}': owner(async (c) => json(await shop(c, 'setDeleted', menuId(c), true))),
+  'POST /api/shop/menu/{id}/restore': owner(async (c) => json(await shop(c, 'setDeleted', menuId(c), false))),
+  'PUT /api/shop/menu-order': owner(async (c) => {
+    const { ids } = await input<{ ids: number[] }>(c.req, { ids: is.ints })
+    await shop(c, 'reorderMenu', ids ?? [])
+    return noContent()
+  }),
+}
+
+/** Finds the route. An {id} is always the path's third part for customers, the fourth for the shop. */
+function match(method: string, path: string): { handler?: Handler; id: string } {
+  const exact = routes[`${method} ${path}`]
+  if (exact) return { handler: exact, id: '' }
+  const parts = path.split('/')
+  const at = parts[2] === 'shop' ? 4 : 3
+  const id = parts[at] ?? ''
+  if (!/^[\w-]{1,64}$/.test(id)) return { id }
+  parts[at] = '{id}'
+  return { handler: routes[`${method} ${parts.join('/')}`], id }
+}
+
+const isLocal = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host.endsWith('.localhost')
+
+export default {
+  async fetch(req, env, exec): Promise<Response> {
+    const url = new URL(req.url)
+    const headers = new Headers({ 'Cache-Control': 'no-store' })
+    let res: Response
+    try {
+      const { handler, id } = match(req.method, url.pathname)
+      if (!handler) throw fail(404, 'not_found', 'no such endpoint')
+      const cfg = loadConfig(env)
+      // Dev mode lets anyone be any customer. Even if it is switched on by
+      // mistake, a public address refuses to work rather than accept that.
+      if (cfg.dev && !isLocal(url.hostname)) cfg.problems.push('DEV_AUTH (must not be set on a public address)')
+      if (cfg.problems.length) {
+        throw fail(503, 'not_configured', `Fix these in secrets.env and deploy again: ${cfg.problems.join(', ')}`)
+      }
+      res = await handler({ req, env, cfg, exec, id, user: '', headers })
+    } catch (e) {
+      if (e instanceof DomainError) {
+        res = json({ error: { code: e.code, message: e.message } }, e.status)
+      } else {
+        console.error(req.method, url.pathname, e)
+        res = json({ error: { code: 'internal', message: 'เกิดข้อผิดพลาด ลองใหม่อีกครั้ง' } }, 500)
+      }
+    }
+    if (res.status === 101) return res // a WebSocket's headers are already on their way
+    for (const [k, v] of headers) res.headers.append(k, v)
+    return res
+  },
+} satisfies ExportedHandler<Env>

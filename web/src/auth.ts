@@ -42,3 +42,14 @@ export async function initCustomerAuth(): Promise<Session> {
   })
   return { mode: 'liff', name: liff.getDecodedIDToken()?.name ?? '' }
 }
+
+/** LINE can only message people who added the shop as a friend. False only when we know they have not. */
+export async function isFriend(): Promise<boolean> {
+  if (!LIFF_ID) return true
+  try {
+    return (await liff.getFriendship()).friendFlag
+  } catch {
+    return true // the shop's LINE account is not linked to this login: nothing the customer can do
+  }
+}
+export const addFriend = () => liff.requestFriendship()
