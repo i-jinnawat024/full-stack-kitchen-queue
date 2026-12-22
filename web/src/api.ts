@@ -200,4 +200,13 @@ export const minuteToClock = (m: number) =>
 export const hoursText = (s: ShopStatus) =>
   s.open_minute === s.close_minute ? 'ตลอดเวลา' : `${minuteToClock(s.open_minute)}–${minuteToClock(s.close_minute)} น.`
 
+/** How long until the clock next shows the opening time. */
+export function msUntilOpening(s: ShopStatus): number {
+  const now = new Date()
+  const at = new Date(now)
+  at.setHours(0, s.open_minute, 0, 0)
+  if (at <= now) at.setDate(at.getDate() + 1)
+  return at.getTime() - now.getTime()
+}
+
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))

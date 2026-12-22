@@ -50,6 +50,25 @@ LINE webhook ──┘                              └─ Worker (src/index.ts)
 
 แก้โค้ดหรือ `secrets.env` แล้วรัน `npm run deploy` ซ้ำ ออเดอร์กับเมนูยังอยู่ ถ้าเปลี่ยน PIN เครื่องที่ใช้ PIN เดิมจะหลุดและต้องใส่ใหม่
 
+## Deploy อัตโนมัติ
+
+push หรือ merge เข้า `main` แล้ว GitHub Actions ([ci.yml](../.github/workflows/ci.yml)) จะทดสอบ แล้ว deploy ให้เมื่อผ่าน
+จากนั้นเช็คว่าร้านตอบและหน้าเว็บเป็นตัวใหม่จริง ส่วน `dev` และ PR ทดสอบอย่างเดียว
+
+ตั้งครั้งเดียวที่ GitHub → Settings → Secrets and variables → Actions
+
+| ชนิด | ชื่อ | ค่า |
+|---|---|---|
+| Secret | `CLOUDFLARE_API_TOKEN` | Cloudflare → My Profile → API Tokens → template **Edit Cloudflare Workers** |
+| Secret | `CLOUDFLARE_ACCOUNT_ID` | `npx wrangler whoami` |
+| Variable | `VITE_LIFF_ID` | ต้องตรงกับ `LIFF_ID` ใน `secrets.env` |
+| Variable | `VITE_SHOP_NAME` | ชื่อร้าน ต้องตรงกับ `SHOP_NAME` ใน `secrets.env` |
+
+**ค่า LINE, PIN และค่าอื่นใน `secrets.env` ไม่ได้อยู่ใน GitHub** ถ้าแก้ ต้องรัน `npm run deploy` จากเครื่องเอง
+Actions จะไม่แตะค่าที่อยู่บน Cloudflare
+
+ถ้าตัวใหม่พัง รัน `npx wrangler rollback` เพื่อกลับไปตัวก่อนหน้า แล้วค่อยแก้ใน `main` (ข้อมูลในร้านไม่ย้อนตาม)
+
 ## ขีดจำกัดของแบบฟรี
 
 - **100,000 คำขอต่อวัน** นับใหม่ 07:00 น. ถ้าเกิน ระบบหยุดรับจนถึงเวลานั้น

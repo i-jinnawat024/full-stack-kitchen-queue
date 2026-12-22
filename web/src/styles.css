@@ -556,6 +556,72 @@ input.short {
   border-top: 1px solid var(--line);
 }
 
+/* Closed: a night-time poster. The stool stands on the edge of the menu below,
+   as it does on the table. Its red belongs to the stool, not to a status. */
+.closed {
+  padding: 20px 20px 0;
+  background: var(--navy);
+  color: #fff;
+  font-size: 1.15rem;
+}
+.closed-name {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.closed-name h1 {
+  font-size: 1.15rem;
+  overflow-wrap: anywhere;
+}
+.closed-state {
+  margin: 18px 0 6px;
+  font-size: clamp(2.5rem, 13vw, 3.5rem);
+  font-weight: 600;
+  line-height: 1.25;
+}
+.closed-art {
+  display: block;
+  width: 208px;
+  margin-left: auto;
+}
+.moon {
+  fill: var(--amber);
+}
+.stool .near {
+  fill: #d92b20;
+}
+.stool .seat {
+  fill: #ee4a37;
+}
+.stool .far {
+  fill: #8e1a14;
+}
+.stool .rung {
+  fill: #b3221a;
+}
+.stool .slots {
+  stroke: #8e1a14;
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.stool.up {
+  transform: translateY(60px) rotate(180deg);
+  transform-origin: 110px 110px;
+  animation: put-up 0.9s 0.35s cubic-bezier(0.5, 0, 0.3, 1) backwards;
+}
+@keyframes put-up {
+  from {
+    transform: translateY(0) rotate(0);
+  }
+  55% {
+    transform: translateY(-20px) rotate(150deg);
+  }
+  85% {
+    transform: translateY(64px) rotate(184deg);
+  }
+}
+
 /* ---------- shop: read from an arm's length, tapped with wet hands ---------- */
 
 .shop {
