@@ -76,16 +76,20 @@ export async function isReachable(token: string, userId: string): Promise<boolea
   }
 }
 
-const verified = new Map<string, { userId: string; until: number }>()
+export interface LineUser {
+  userId: string
+  name: string // as shown in LINE; '' if the LIFF app may not see it (scope "profile")
+}
+const verified = new Map<string, LineUser & { until: number }>()
 
 /**
  * The LINE user an ID token belongs to, or null if LINE says it is not genuine.
  * Never trust a user ID sent by the browser. Remembered for a few minutes,
  * because a waiting customer's screen asks again and again.
  */
-export async function verifyIdToken(idToken: string, loginChannelId: string): Promise<string | null> {
+export async function verifyIdToken(idToken: string, loginChannelId: string): Promise<LineUser | null> {
   const hit = verified.get(idToken)
-  if (hit && Date.now() < hit.until) return hit.userId
+  if (hit && Date.now() < hit.until) return hit
   const res = await fetch(`${API}/oauth2/v2.1/verify`, {
     method: 'POST',
     body: new URLSearchParams({ id_token: idToken, client_id: loginChannelId }),
@@ -93,11 +97,12 @@ export async function verifyIdToken(idToken: string, loginChannelId: string): Pr
   })
   if (res.status === 400) return null
   if (!res.ok) throw new LineError(res.status, await res.text())
-  const { sub, exp } = (await res.json()) as { sub?: string; exp?: number }
+  const { sub, exp, name } = (await res.json()) as { sub?: string; exp?: number; name?: string }
   if (!sub || !exp) return null
   if (verified.size >= 1000) verified.clear()
-  verified.set(idToken, { userId: sub, until: Math.min(Date.now() + 5 * 60_000, exp * 1000) })
-  return sub
+  const user = { userId: sub, name: name ?? '' }
+  verified.set(idToken, { ...user, until: Math.min(Date.now() + 5 * 60_000, exp * 1000) })
+  return user
 }
 
 export interface LineEvent {
@@ -109,7 +114,8 @@ export interface LineEvent {
 
 /** What the bot answers in the chat, or '' for nothing. Ordering only happens on the LIFF page. */
 export function chatReply(ev: LineEvent, liffUrl: string): string {
-  const link = `สั่งอาหารได้ที่นี่เลยครับ 👉 ${liffUrl}`
+  // Answers to a message are free, so this is the cheapest way to tell someone where their order is.
+  const link = `สั่งอาหารได้ที่นี่เลยครับ 👉 ${liffUrl}\nดูสถานะและประวัติการสั่ง 👉 ${liffUrl}?view=orders`
   if (ev.type === 'follow') return `ขอบคุณที่เพิ่มเพื่อนครับ 🙏\n${link}`
   if (ev.type !== 'message') return ''
   // Customers used to order by typing. Without this line they could believe

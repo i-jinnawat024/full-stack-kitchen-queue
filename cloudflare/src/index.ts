@@ -4,8 +4,8 @@ import {
   clientKey, cookieOf, sameSecret, SESSION_TTL, sessionCookie, sessionLeft, signSession, type SessionKind,
 } from './auth'
 import { loadConfig, PAY_WITHIN_MS, type Config, type Env } from './config'
-import { checkPhoto, DomainError, invalid, isStatus, MAX_PHOTO_BYTES, notFound, type CartLine, type MenuInput, type Settings } from './domain'
-import { chatReply, reply, validSignature, verifyIdToken, type LineEvent } from './line'
+import { checkPhoto, DomainError, invalid, isStatus, MAX_PHOTO_BYTES, notFound, PERIODS, type CartLine, type MenuInput, type Settings } from './domain'
+import { chatReply, reply, validSignature, verifyIdToken, type LineEvent, type LineUser } from './line'
 import { promptPayPayload } from './promptpay'
 import type { Result, ShopMethod } from './shop'
 import type { MyOrder, Order, Store } from './store'
@@ -19,6 +19,7 @@ interface Ctx {
   exec: ExecutionContext
   id: string // {id} from the path
   user: string // the customer's LINE user ID, on customer routes
+  userName: string
   headers: Headers // sent with the answer
 }
 type Handler = (c: Ctx) => Promise<Response>
@@ -35,6 +36,8 @@ const orderJson = ({ line_user_id: _, idempotency_key: __, ...o }: Omit<Order, '
   ...o,
   pay_by: iso(o.pay_by),
   paid_at: iso(o.paid_at),
+  claimed_at: iso(o.claimed_at),
+  denied_at: iso(o.denied_at),
   seen_at: iso(o.seen_at),
   created_at: iso(o.created_at),
   updated_at: iso(o.updated_at),
@@ -112,17 +115,18 @@ const menuId = (c: Ctx) => {
 // ---- who is asking ----
 
 const customer = (h: Handler): Handler => async (c) => {
-  c.user = await customerId(c)
+  const who = await customerOf(c)
+  if (who) [c.user, c.userName] = [who.userId, who.name]
   if (!c.user) throw fail(401, 'unauthorized', 'กรุณาเปิดผ่าน LINE ใหม่อีกครั้ง')
   return h(c)
 }
-async function customerId({ req, cfg }: Ctx): Promise<string> {
+async function customerOf({ req, cfg }: Ctx): Promise<LineUser | null> {
   const devUser = req.headers.get('X-Dev-User')
-  if (cfg.dev && devUser) return `dev:${devUser}`
+  if (cfg.dev && devUser) return { userId: `dev:${devUser}`, name: devUser }
   const token = /^Bearer (.+)$/.exec(req.headers.get('Authorization') ?? '')?.[1]
-  if (!token || !cfg.loginChannelId) return ''
+  if (!token || !cfg.loginChannelId) return null
   try {
-    return (await verifyIdToken(token, cfg.loginChannelId)) ?? ''
+    return await verifyIdToken(token, cfg.loginChannelId)
   } catch (e) {
     // LINE is down, which says nothing about the customer. A 401 would tell them to log in again.
     console.error('verify LINE login', String(e))
@@ -195,7 +199,7 @@ const createOrder: Handler = async (c) => {
   if (payment === 'promptpay' && !c.cfg.promptPayId) throw invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
 
   const { order, created } = await shop(c, 'createOrder', {
-    userId: c.user, key, note: b.note ?? '', payment, payWithinMs: PAY_WITHIN_MS,
+    userId: c.user, userName: c.userName, key, note: b.note ?? '', payment, payWithinMs: PAY_WITHIN_MS,
     lines: (b.items ?? []).map((l) => ({ menu_item_id: l.menu_item_id ?? 0, qty: l.qty ?? 0, options: l.options ?? [] })),
     expectedTotal: b.expected_total_satang ?? undefined,
   })
@@ -254,6 +258,11 @@ const routes: Record<string, Handler> = {
   'POST /api/orders': customer(createOrder),
   'GET /api/orders/mine': customer(async (c) =>
     json({ orders: (await shop(c, 'ordersOf', c.user)).map((o) => customerJson(c.cfg, o)) })),
+  'GET /api/orders/history': customer(async (c) => {
+    const before = new URL(c.req.url).searchParams.get('before') || undefined
+    const { orders, more } = await shop(c, 'historyOf', c.user, before)
+    return json({ orders: orders.map((o) => customerJson(c.cfg, o)), more })
+  }),
   'GET /api/orders/{id}': customer(async (c) => {
     const o = await shop(c, 'getOrder', c.id)
     if (o.line_user_id !== c.user) throw notFound() // looks exactly like a missing order
@@ -261,6 +270,9 @@ const routes: Record<string, Handler> = {
   }),
   'POST /api/orders/{id}/cancel': customer(async (c) =>
     json(customerJson(c.cfg, await shop(c, 'transition', c.id, 'CANCELLED', { kind: 'customer', userId: c.user })))),
+
+  'POST /api/orders/{id}/paid': customer(async (c) =>
+    json(customerJson(c.cfg, await shop(c, 'claimPaid', c.id, c.user)))),
 
   // Kitchen screen
   'POST /api/shop/login': login,
@@ -270,6 +282,8 @@ const routes: Record<string, Handler> = {
     return shopStub(c.env).fetch(c.req)
   }),
   'GET /api/shop/orders': staff(async (c) => json({ orders: (await shop(c, 'activeOrders')).map(orderJson) })),
+  'GET /api/shop/orders/expired': staff(async (c) => json({ orders: (await shop(c, 'expiredOrders')).map(orderJson) })),
+  'POST /api/shop/orders/{id}/not-paid': staff(async (c) => json(orderJson(await shop(c, 'denyPaid', c.id, PAY_WITHIN_MS)))),
   'PATCH /api/shop/orders/{id}': staff(async (c) => {
     const { status } = await input<{ status: string }>(c.req, { status: is.string })
     if (!status || !isStatus(status)) throw fail(409, 'invalid_transition', 'ไม่รู้จักสถานะนี้')
@@ -293,6 +307,12 @@ const routes: Record<string, Handler> = {
   }),
 
   // Owner
+  'GET /api/shop/sales': owner(async (c) => {
+    const q = new URL(c.req.url).searchParams
+    const period = PERIODS.find((p) => p === (q.get('period') ?? 'day'))
+    if (!period) throw invalid('period must be day, week or month')
+    return json(await shop(c, 'sales', period, q.get('date') ?? undefined))
+  }),
   'POST /api/shop/menu': owner(async (c) => json(await shop(c, 'createMenuItem', await menuInput(c.req)), 201)),
   'PUT /api/shop/menu/{id}': owner(async (c) =>
     json(await shop(c, 'updateMenuItem', menuId(c), await menuInput(c.req)))),
@@ -340,7 +360,7 @@ export default {
       if (cfg.problems.length) {
         throw fail(503, 'not_configured', `Fix these in secrets.env and deploy again: ${cfg.problems.join(', ')}`)
       }
-      res = await handler({ req, env, cfg, exec, id, user: '', headers })
+      res = await handler({ req, env, cfg, exec, id, user: '', userName: '', headers })
     } catch (e) {
       if (e instanceof DomainError) {
         res = json({ error: { code: e.code, message: e.message } }, e.status)

@@ -30,6 +30,10 @@ export const tooManyUnpaid = () =>
   new DomainError(409, 'too_many_unpaid', 'คุณมีออเดอร์ที่รอชำระเงินอยู่แล้ว กรุณาชำระหรือยกเลิกก่อนสั่งใหม่')
 export const tooManyWaiting = () =>
   new DomainError(409, 'too_many_waiting', `คุณมี ${MAX_WAITING} คิวที่ร้านยังไม่กดรับ รอร้านกดรับก่อนแล้วค่อยสั่งเพิ่ม`)
+export const claimed = () =>
+  new DomainError(409, 'claimed', 'แจ้งร้านว่าโอนแล้ว จึงยกเลิกเองไม่ได้ ทักร้านในแชทเพื่อยกเลิกและขอเงินคืน')
+export const tooLateToClaim = () =>
+  new DomainError(409, 'too_late', 'คิวนี้จบไปแล้ว ถ้าโอนเงินแล้ว ส่งสลิปในแชทร้าน ร้านเปิดคิวนี้ต่อให้ได้')
 export const notFound = () => new DomainError(404, 'not_found', 'ไม่พบรายการ')
 export const invalidTransition = () =>
   new DomainError(409, 'invalid_transition', 'เปลี่ยนสถานะนี้ไม่ได้แล้ว (อาจมีคนเปลี่ยนไปก่อน)')
@@ -45,7 +49,7 @@ const TRANSITIONS: Record<Status, Status[]> = {
   READY: ['PICKED_UP', 'PREPARING'], // back: "done" was tapped by mistake
   PICKED_UP: [],
   CANCELLED: [],
-  EXPIRED: [],
+  EXPIRED: ['PREPARING'], // the money was there after all
 }
 export const isStatus = (s: string): s is Status => Object.hasOwn(TRANSITIONS, s)
 export const canTransition = (from: Status, to: Status) => TRANSITIONS[from].includes(to)
@@ -83,17 +87,26 @@ function dishList(dishes: Dish[]): string {
  * so "we got your money" is only on the page: its status changes to cooking.
  */
 export function notificationFor(
-  o: { order_no: string; total_satang: number; payment_method: PaymentMethod; items: Dish[] }, to: Status, actor: ActorKind,
+  o: { order_no: string; status: Status; total_satang: number; payment_method: PaymentMethod; claimed_at?: number | null; items: Dish[] },
+  to: Status, actor: ActorKind,
 ): string {
   const dishes = `\n\n${dishList(o.items)}`
   if (to === 'READY') {
     const pay = o.payment_method === 'cash' ? `\n\nจ่ายที่ร้าน ${o.total_satang / 100} บาท` : ''
     return `อาหารเสร็จแล้วครับ 🍽️\nคิว #${o.order_no} มารับที่ร้านได้เลย${dishes}${pay}`
   }
-  if (to === 'EXPIRED') return `คิว #${o.order_no} หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้วโปรดแจ้งร้าน${dishes}`
-  if (to === 'CANCELLED' && actor === 'shop') return `ขออภัย ร้านยกเลิกคิว #${o.order_no} แล้วครับ${dishes}`
+  if (to === 'EXPIRED') return `คิว #${o.order_no} หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้ว ส่งสลิปในแชทนี้ ร้านเปิดคิวต่อให้ได้${dishes}`
+  // They were told it had expired, so the page alone is not enough here.
+  if (to === 'PREPARING' && o.status === 'EXPIRED') return `ร้านเห็นเงินของคิว #${o.order_no} แล้วครับ กำลังทำให้เลย${dishes}`
+  if (to === 'CANCELLED' && actor === 'shop') {
+    const refund = o.claimed_at ? '\nถ้าโอนเงินไปแล้ว ส่งสลิปในแชทนี้เพื่อขอเงินคืนครับ' : ''
+    return `ขออภัย ร้านยกเลิกคิว #${o.order_no} แล้วครับ${refund}${dishes}`
+  }
   return ''
 }
+/** The shop looked and found no transfer, though the customer said there was one. */
+export const moneyNotFound = (orderNo: string, minutes: number) =>
+  `ร้านยังไม่เห็นเงินของคิว #${orderNo} ครับ\nถ้าโอนแล้ว ส่งสลิปในแชทนี้ แล้วกด "โอนแล้ว" ในหน้าออเดอร์อีกครั้งภายใน ${minutes} นาที`
 
 // ---- time ----
 
@@ -108,10 +121,39 @@ export const MINUTE = 60_000
  * morning, so queue numbers do not restart while a night shop is still open.
  */
 export const dateOf = (ms: number) => new Date(ms + OFFSET_MS - 5 * 3_600_000).toISOString().slice(0, 10)
+/** The hour of the day in the shop's time zone, as SQL: 0-23. */
+export const hourSql = (column: string) => `(${column} + ${OFFSET_MS}) / 3600000 % 24`
 /** "12:15" in the shop's time zone. */
 export const clockOf = (ms: number) => new Date(ms + OFFSET_MS).toISOString().slice(11, 16)
 /** 600 -> "10:00" */
 const clockText = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+
+// ---- sales periods ----
+
+export const PERIODS = ['day', 'week', 'month'] as const
+export type Period = (typeof PERIODS)[number]
+export interface Range {
+  from: string // shop days, both included
+  to: string
+}
+const DATE = /^\d{4}-\d{2}-\d{2}$/
+export const addDays = (date: string, n: number) =>
+  new Date(Date.parse(date) + n * DAY_MS).toISOString().slice(0, 10)
+
+/** The day, week (from Monday) or calendar month that a day is in. */
+export function periodOf(period: Period, date: string): Range {
+  if (!DATE.test(date) || Number.isNaN(Date.parse(date)) || addDays(date, 0) !== date) throw invalid('วันที่ไม่ถูกต้อง')
+  const d = new Date(date)
+  if (period === 'week') {
+    const from = addDays(date, -((d.getUTCDay() + 6) % 7))
+    return { from, to: addDays(from, 6) }
+  }
+  if (period === 'month') {
+    const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0))
+    return { from: `${date.slice(0, 8)}01`, to: last.toISOString().slice(0, 10) }
+  }
+  return { from: date, to: date }
+}
 
 export interface Settings {
   accepting_orders: boolean // the shop's own switch
@@ -143,6 +185,10 @@ export interface CartLine {
 
 const chars = (s: string) => [...s].length // Thai text counts per code point, like the old server
 const squeeze = (s: string) => s.trim().split(/\s+/).join(' ')
+
+/** A LINE name for the kitchen screen: one short line, without characters that hide or reorder text. */
+export const customerName = (name: string) =>
+  [...squeeze(name.replace(/[\p{Cc}\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/gu, ' '))].slice(0, 40).join('')
 
 export function checkCart(lines: CartLine[], note: string) {
   if (lines.length === 0) throw invalid('ตะกร้าว่าง')
@@ -188,8 +234,9 @@ export function checkPhoto(data: Uint8Array) {
 // ---- owner alert ----
 
 /** One message for all missed orders, because each push counts against the LINE quota. */
-export function unseenAlert(missed: { order_no: string; created_at: number }[]): string {
-  const shown = missed.slice(0, 10).map((o) => `#${o.order_no} สั่งเมื่อ ${clockOf(o.created_at)} น.`)
+export function unseenAlert(missed: { order_no: string; created_at: number; claimed_at?: number | null }[]): string {
+  const shown = missed.slice(0, 10).map((o) =>
+    o.claimed_at ? `#${o.order_no} ลูกค้าแจ้งโอนเมื่อ ${clockOf(o.claimed_at)} น.` : `#${o.order_no} สั่งเมื่อ ${clockOf(o.created_at)} น.`)
   if (missed.length > shown.length) shown.push(`และอีก ${missed.length - shown.length} ออเดอร์`)
   return [
     `⚠️ มี ${missed.length} ออเดอร์ที่ยังไม่มีใครกดรับ`,

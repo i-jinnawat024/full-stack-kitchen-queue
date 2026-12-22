@@ -11,12 +11,12 @@ const PUSHES_PER_ALARM = 20 // two requests each, and the free plan allows 50 pe
 
 /** What the Worker may ask for. */
 export type ShopMethod =
-  | 'createOrder' | 'transition' | 'markSeen' | 'getOrder' | 'ordersOf' | 'activeOrders'
-  | 'shopStatus' | 'settings' | 'updateSettings'
+  | 'createOrder' | 'transition' | 'markSeen' | 'getOrder' | 'ordersOf' | 'historyOf' | 'claimPaid' | 'denyPaid' | 'expiredOrders' | 'activeOrders'
+  | 'sales' | 'shopStatus' | 'settings' | 'updateSettings'
   | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu' | 'setPhoto' | 'photo'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
 // These change what the kitchen board shows.
-const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'updateSettings']
+const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings']
 
 export type Result = { ok: unknown } | { refused: { status: number; code: string; message: string } }
 
