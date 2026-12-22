@@ -85,10 +85,15 @@ const TIMEOUT_MS = 20_000
 
 type HeaderSource = () => Promise<Record<string, string>>
 let authHeaders: HeaderSource = async () => ({})
+let loginRefused = async () => {}
 
-/** Set once at startup: LIFF bearer token, or X-Dev-User in dev mode. */
-export function setAuthHeaders(fn: HeaderSource) {
+/**
+ * Set once at startup: LIFF bearer token, or X-Dev-User in dev mode. `refused`
+ * runs when the server does not accept them, before the request fails.
+ */
+export function setAuthHeaders(fn: HeaderSource, refused = async () => {}) {
   authHeaders = fn
+  loginRefused = refused
 }
 
 async function request<T>(
@@ -108,6 +113,7 @@ async function request<T>(
       credentials: 'same-origin',
       signal: giveUp.signal,
     })
+    if (res.status === 401) await loginRefused()
     return await answer<T>(res)
   } finally {
     clearTimeout(timer)

@@ -42,10 +42,12 @@ export const newCartKey = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 const emptyCart = (): SavedCart => ({ key: newCartKey(), lines: [], note: '', method: 'cash', sent: false })
 
+const isLine = (l: CartEntry) => typeof l.item.price_satang === 'number' && l.qty > 0 && Array.isArray(l.options)
+
 function read(store: Storage, entry: string): Stored | null {
   try {
     const c = JSON.parse(store.getItem(entry) ?? 'null') as Stored | null
-    return entry.startsWith(VERSION) && c && Array.isArray(c.lines) && Date.now() - c.at < KEEP_MS ? c : null
+    return entry.startsWith(VERSION) && c && c.lines.every(isLine) && Date.now() - c.at < KEEP_MS ? c : null
   } catch {
     return null
   }
@@ -59,8 +61,8 @@ function newest(store: Storage, user: string): SavedCart | null {
     if (!c) store.removeItem(entry)
     else if (entry === name(user, c.key)) found.push(c)
   }
-  // One that may be an order already matters most, then one with food in it.
-  const rank = (c: Stored) => (c.sent ? 2 : c.lines.length > 0 ? 1 : 0)
+  // One with food in it before an empty one, then one that may be an order already.
+  const rank = (c: Stored) => (c.lines.length > 0 ? 2 : 0) + (c.sent ? 1 : 0)
   return found.sort((a, b) => rank(b) - rank(a) || b.at - a.at)[0] ?? null
 }
 
