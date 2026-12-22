@@ -5,3 +5,5 @@ web/node_modules/
 web/dist/
 .DS_Store
 deploy/prod/.deploy-state
+deploy/trial/worker/wrangler.json
+.wrangler/

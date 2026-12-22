@@ -1,0 +1,37 @@
+# A trial run on your own computer: production mode, its own database, no domain needed.
+# HTTPS and the public address come from Cloudflare (worker/ + the tunnel below), so there is no Caddy here.
+# Start it with ./trial.sh (see README.md in this folder).
+name: line-food-order-trial
+
+services:
+  db:
+    extends: { file: ../prod/docker-compose.yml, service: db }
+
+  app:
+    extends: { file: ../prod/docker-compose.yml, service: app }
+    image: line-food-order:trial
+    ports:
+      - "127.0.0.1:8088:8080" # this computer only; the tunnel is the single way in
+    networks:
+      default:
+        aliases: [app.shop.internal] # the name the tunnel looks up
+
+  backup:
+    extends: { file: ../prod/docker-compose.yml, service: backup }
+
+  # Dials out to Cloudflare, so no port is opened on the router. Only the Worker can use it:
+  # the tunnel has no public hostname of its own.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    profiles: [public] # started by ./trial.sh public, not by up
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol quic run
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  backups:

@@ -94,6 +94,7 @@ func (f *failLimiter) sweep(now time.Time) {
 // is used instead. This trusts the header, so it is only right while the app is
 // reachable through Caddy alone: behind a CDN or a second proxy, or with the
 // port exposed, every client would share one budget or could pick its own.
+// The trial setup has no Caddy; its Worker sets the header (deploy/trial/worker).
 //
 // An IPv6 customer usually owns a whole /64 and can switch addresses inside it
 // for free, so IPv6 is counted per /64. An IPv4-mapped IPv6 address counts as
