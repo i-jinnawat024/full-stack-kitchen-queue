@@ -13,7 +13,7 @@ const PUSHES_PER_ALARM = 20 // two requests each, and the free plan allows 50 pe
 export type ShopMethod =
   | 'createOrder' | 'transition' | 'markSeen' | 'getOrder' | 'ordersOf' | 'activeOrders'
   | 'shopStatus' | 'settings' | 'updateSettings'
-  | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu'
+  | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu' | 'setPhoto' | 'photo'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
 // These change what the kitchen board shows.
 const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'updateSettings']

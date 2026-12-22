@@ -1,10 +1,10 @@
 // The Worker: HTTP, logins and input checks. The orders themselves live in the
 // Shop object (shop.ts), which handles one request at a time.
 import {
-  clientKey, cookieOf, OWNER_TTL, sameSecret, sessionCookie, sessionLeft, SHOP_TTL, signSession, type SessionKind,
+  clientKey, cookieOf, sameSecret, SESSION_TTL, sessionCookie, sessionLeft, signSession, type SessionKind,
 } from './auth'
 import { loadConfig, PAY_WITHIN_MS, type Config, type Env } from './config'
-import { DomainError, invalid, isStatus, notFound, type CartLine, type MenuInput, type Settings } from './domain'
+import { checkPhoto, DomainError, invalid, isStatus, MAX_PHOTO_BYTES, notFound, type CartLine, type MenuInput, type Settings } from './domain'
 import { chatReply, reply, validSignature, verifyIdToken, type LineEvent } from './line'
 import { promptPayPayload } from './promptpay'
 import type { Result, ShopMethod } from './shop'
@@ -133,35 +133,47 @@ async function customerId({ req, cfg }: Ctx): Promise<string> {
 const nowSec = () => Math.floor(Date.now() / 1000)
 const left = ({ req, cfg }: Ctx, kind: SessionKind) =>
   sessionLeft(cfg.sessionKeys[kind], kind, cookieOf(req, `${kind}_session`), nowSec())
-const startSession = (c: Ctx, kind: SessionKind, ttl: number) =>
-  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionKeys[kind], kind, nowSec() + ttl), ttl))
+const startSession = (c: Ctx, kind: SessionKind) =>
+  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionKeys[kind], kind, nowSec() + SESSION_TTL), SESSION_TTL))
+const endSession = (c: Ctx, kind: SessionKind) => c.headers.append('Set-Cookie', sessionCookie(c.req, kind, '', 0))
+const isOwner = (c: Ctx) => left(c, 'owner') > 0
 
 const staff = (h: Handler): Handler => async (c) => {
   const secs = left(c, 'shop')
   if (!secs) throw fail(401, 'unauthorized', 'กรุณาใส่ PIN ร้าน')
   // The kitchen screen asks all day. Renew it past half its life: it must
   // never drop to the PIN page, silent, in the middle of a shift.
-  if (secs < SHOP_TTL / 2) startSession(c, 'shop', SHOP_TTL)
+  if (secs < SESSION_TTL / 2) {
+    startSession(c, 'shop')
+    if (isOwner(c)) startSession(c, 'owner')
+  }
   return h(c)
 }
-/** The owner's PIN on top of the shop session: staff should not change prices by accident. */
+/** Only who logged in with the owner's PIN: staff should not change prices by accident. */
 const owner = (h: Handler): Handler => staff(async (c) => {
-  if (!left(c, 'owner')) throw fail(403, 'owner_required', 'กรุณาใส่ PIN เจ้าของร้าน')
+  if (!isOwner(c)) throw fail(403, 'owner_required', 'ต้องเข้าด้วย PIN เจ้าของร้าน')
   return h(c)
 })
 
-const login = (kind: SessionKind, ttl: number): Handler => async (c) => {
-  // Separate budgets, so wrong owner PINs never lock the kitchen out.
-  const key = `${kind}:${clientKey(c.req)}`
+/** One login for everybody: the PIN says who it is. */
+const login: Handler = async (c) => {
+  const key = `shop:${clientKey(c.req)}`
   const { pin } = await input<{ pin: string }>(c.req, { pin: is.string })
   if (!(await shop(c, 'takeGuess', key))) throw fail(429, 'rate_limited', 'ลองบ่อยเกินไป รอสักครู่')
-  if (!sameSecret(pin ?? '', kind === 'shop' ? c.cfg.shopPin : c.cfg.ownerPin)) {
-    throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
-  }
+  const asOwner = sameSecret(pin ?? '', c.cfg.ownerPin)
+  if (!asOwner && !sameSecret(pin ?? '', c.cfg.shopPin)) throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
   await shop(c, 'refundGuess', key)
-  startSession(c, kind, ttl)
+  startSession(c, 'shop')
+  if (asOwner) startSession(c, 'owner')
+  else endSession(c, 'owner') // staff taking over the owner's screen
   return noContent()
 }
+const logout: Handler = async (c) => {
+  endSession(c, 'shop')
+  endSession(c, 'owner')
+  return noContent()
+}
+const shopSettings = async (c: Ctx) => json({ ...(await shop(c, 'shopStatus')), is_owner: isOwner(c) })
 
 // ---- routes ----
 
@@ -228,6 +240,12 @@ const routes: Record<string, Handler> = {
 
   // Customers (LIFF page)
   'GET /api/menu': async (c) => json({ items: await shop(c, 'menuForCustomers') }),
+  'GET /api/photos/{id}': async (c) => {
+    const data = await shop(c, 'photo', c.id)
+    // Kept by the phone for good, so each customer asks for each photo once: every request counts against the free plan.
+    c.headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    return new Response(data, { headers: { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff' } })
+  },
   'GET /api/status': async (c) => json({
     ...(await shop(c, 'shopStatus')),
     payment_methods: c.cfg.promptPayId ? ['cash', 'promptpay'] : ['cash'],
@@ -245,7 +263,8 @@ const routes: Record<string, Handler> = {
     json(customerJson(c.cfg, await shop(c, 'transition', c.id, 'CANCELLED', { kind: 'customer', userId: c.user })))),
 
   // Kitchen screen
-  'POST /api/shop/login': login('shop', SHOP_TTL),
+  'POST /api/shop/login': login,
+  'DELETE /api/shop/login': logout,
   'GET /api/shop/stream': staff(async (c) => {
     if (c.req.headers.get('Upgrade') !== 'websocket') throw fail(426, 'websocket_only', 'expected a WebSocket')
     return shopStub(c.env).fetch(c.req)
@@ -257,16 +276,16 @@ const routes: Record<string, Handler> = {
     return json(orderJson(await shop(c, 'transition', c.id, status, { kind: 'shop' })))
   }),
   'POST /api/shop/orders/{id}/seen': staff(async (c) => json(orderJson(await shop(c, 'markSeen', c.id)))),
-  'GET /api/shop/settings': staff(async (c) => json(await shop(c, 'shopStatus'))),
+  'GET /api/shop/settings': staff(shopSettings),
   'PATCH /api/shop/settings': staff(async (c) => {
     const b = await input<Settings>(c.req, { accepting_orders: is.bool, open_minute: is.int, close_minute: is.int })
     const patch = Object.fromEntries(Object.entries(b).filter(([, v]) => v !== null)) as Partial<Settings>
     if (Object.keys(patch).length === 0) throw invalid('nothing to change')
     await shop(c, 'updateSettings', patch)
-    return json(await shop(c, 'shopStatus'))
+    return shopSettings(c)
   }),
   'GET /api/shop/menu': staff(async (c) =>
-    json({ items: await shop(c, 'menuForShop'), is_owner: left(c, 'owner') > 0 })),
+    json({ items: await shop(c, 'menuForShop'), is_owner: isOwner(c) })),
   'PATCH /api/shop/menu/{id}': staff(async (c) => {
     const { is_available } = await input<{ is_available: boolean }>(c.req, { is_available: is.bool })
     if (typeof is_available !== 'boolean') throw invalid('is_available is required')
@@ -274,16 +293,17 @@ const routes: Record<string, Handler> = {
   }),
 
   // Owner
-  'POST /api/shop/owner': staff(login('owner', OWNER_TTL)),
-  'DELETE /api/shop/owner': staff(async (c) => {
-    c.headers.append('Set-Cookie', sessionCookie(c.req, 'owner', '', 0))
-    return noContent()
-  }),
   'POST /api/shop/menu': owner(async (c) => json(await shop(c, 'createMenuItem', await menuInput(c.req)), 201)),
   'PUT /api/shop/menu/{id}': owner(async (c) =>
     json(await shop(c, 'updateMenuItem', menuId(c), await menuInput(c.req)))),
   'DELETE /api/shop/menu/{id}': owner(async (c) => json(await shop(c, 'setDeleted', menuId(c), true))),
   'POST /api/shop/menu/{id}/restore': owner(async (c) => json(await shop(c, 'setDeleted', menuId(c), false))),
+  'PUT /api/shop/menu/{id}/photo': owner(async (c) => {
+    const data = await readBody(c.req, MAX_PHOTO_BYTES)
+    checkPhoto(data)
+    return json(await shop(c, 'setPhoto', menuId(c), new Uint8Array(data).buffer))
+  }),
+  'DELETE /api/shop/menu/{id}/photo': owner(async (c) => json(await shop(c, 'setPhoto', menuId(c), null))),
   'PUT /api/shop/menu-order': owner(async (c) => {
     const { ids } = await input<{ ids: number[] }>(c.req, { ids: is.ints })
     await shop(c, 'reorderMenu', ids ?? [])

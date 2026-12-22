@@ -23,16 +23,26 @@ describe('statuses', () => {
     expect(all.map(customerMayCancel)).toEqual([true, true, false, false, false])
   })
   it('messages customers only about what they are waiting for', () => {
-    const o = (status: Status, payment_method: 'cash' | 'promptpay' = 'cash') => ({ order_no: '007', status, total_satang: 12050, payment_method })
+    const o = (status: Status, payment_method: 'cash' | 'promptpay' = 'cash') => ({
+      order_no: '007', status, total_satang: 12050, payment_method,
+      items: [{ name: 'กะเพรา', qty: 2, options: ['ไม่เผ็ด', 'ไข่ดาว'] }, { name: 'ชาเย็น', qty: 1, options: [] }],
+    })
     const ready = notificationFor(o('PREPARING'), 'READY', 'shop')
     expect(ready).toContain('#007')
     expect(ready).toContain('จ่ายที่ร้าน 120.5 บาท')
+    expect(ready).toContain('\n• กะเพรา x2 (ไม่เผ็ด, ไข่ดาว)\n• ชาเย็น x1\n')
     expect(notificationFor(o('PREPARING', 'promptpay'), 'READY', 'shop')).not.toContain('จ่าย') // already paid
-    expect(notificationFor(o('PENDING_PAYMENT', 'promptpay'), 'PREPARING', 'shop')).toContain('ได้รับเงิน')
+    expect(notificationFor(o('PENDING_PAYMENT', 'promptpay'), 'PREPARING', 'shop')).toBe('') // the page says it
     expect(notificationFor(o('PENDING_PAYMENT', 'promptpay'), 'EXPIRED', 'system')).toContain('หมดเวลา')
     expect(notificationFor(o('PREPARING'), 'CANCELLED', 'shop')).toContain('ยกเลิก')
     expect(notificationFor(o('CONFIRMED'), 'CANCELLED', 'customer')).toBe('')
     expect(notificationFor(o('CONFIRMED'), 'PREPARING', 'shop')).toBe('') // saves LINE quota
+  })
+  it('keeps the longest order within what LINE takes', () => {
+    const items = Array.from({ length: 30 }, () => ({ name: 'ก'.repeat(60), qty: 20, options: Array(12).fill('ข'.repeat(40)) }))
+    const text = notificationFor({ order_no: '007', total_satang: 100, payment_method: 'cash', items }, 'READY', 'shop')
+    expect(text).toContain('และอีก 20 รายการ')
+    expect(text.length).toBeLessThan(5000)
   })
 })
 

@@ -16,6 +16,7 @@ export interface MenuItem {
   sold_today: number
   remaining: number | null
   options: string[]
+  photo: string | null // see photoUrl
   deleted?: boolean // removed by the owner; only the shop's list has these
 }
 
@@ -64,6 +65,9 @@ export interface ShopStatus {
   close_minute: number // the same as open_minute: never closes
 }
 
+/** What the shop's own screens get. */
+export type ShopSettings = ShopStatus & { is_owner: boolean }
+
 export interface CartLine {
   menu_item_id: number
   qty: number
@@ -102,14 +106,14 @@ async function request<T>(
   body?: unknown,
   extraHeaders: Record<string, string> = {},
 ): Promise<T> {
-  const headers = { 'Content-Type': 'application/json', ...(await authHeaders()), ...extraHeaders }
+  const headers = { 'Content-Type': body instanceof Blob ? body.type : 'application/json', ...(await authHeaders()), ...extraHeaders }
   const giveUp = new AbortController()
   const timer = setTimeout(() => giveUp.abort(new Error('ไม่ได้รับคำตอบจากร้าน ตรวจอินเทอร์เน็ตแล้วลองใหม่')), TIMEOUT_MS)
   try {
     const res = await fetch(path, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
       credentials: 'same-origin',
       signal: giveUp.signal,
     })
@@ -156,27 +160,30 @@ export const api = {
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
-  shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }),
+  shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }), // the PIN decides: staff or owner
+  shopLogout: () => request<void>('DELETE', '/api/shop/login'),
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
   shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
-  shopSettings: () => request<ShopStatus>('GET', '/api/shop/settings'),
+  shopSettings: () => request<ShopSettings>('GET', '/api/shop/settings'),
   shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute'>>) =>
-    request<ShopStatus>('PATCH', '/api/shop/settings', patch),
+    request<ShopSettings>('PATCH', '/api/shop/settings', patch),
   shopMenu: () => request<{ items: MenuItem[]; is_owner: boolean }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
 
-  // These need the owner's PIN; without it they fail with code 'owner_required'.
-  ownerLogin: (pin: string) => request<void>('POST', '/api/shop/owner', { pin }),
-  ownerLogout: () => request<void>('DELETE', '/api/shop/owner'),
+  // Only for who logged in with the owner's PIN.
   ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
   ownerUpdateMenu: (id: number, input: MenuInput) => request<MenuItem>('PUT', `/api/shop/menu/${id}`, input),
   ownerDeleteMenu: (id: number) => request<MenuItem>('DELETE', `/api/shop/menu/${id}`),
   ownerRestoreMenu: (id: number) => request<MenuItem>('POST', `/api/shop/menu/${id}/restore`),
+  ownerSetPhoto: (id: number, photo: Blob | null) =>
+    request<MenuItem>(photo ? 'PUT' : 'DELETE', `/api/shop/menu/${id}/photo`, photo ?? undefined),
   ownerReorderMenu: (ids: number[]) => request<void>('PUT', '/api/shop/menu-order', { ids }),
 }
+
+export const photoUrl = (photo: string) => `/api/photos/${photo}`
 
 export const baht = (satang: number) =>
   (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0 }) + ' ฿'

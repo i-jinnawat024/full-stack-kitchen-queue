@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, ApiError, baht, errorText, type MenuItem, type MenuInput } from './api'
+import { api, baht, errorText, photoUrl, type MenuItem, type MenuInput } from './api'
+import { shrinkPhoto } from './photo'
 import { Confirm, Sheet, Switch } from './ui'
 
 /**
- * The menu tab. Anyone in the kitchen can mark a dish sold out; changing the
- * menu itself asks for the owner's PIN, which the server forgets after 15 minutes.
+ * The menu tab. Anyone in the kitchen can mark a dish sold out; only who logged
+ * in with the owner's PIN can change the menu itself.
  */
 export default function MenuAdmin() {
   const [items, setItems] = useState<MenuItem[] | null>(null)
@@ -12,8 +13,6 @@ export default function MenuAdmin() {
   const [editing, setEditing] = useState<MenuItem | 'new' | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  // Set while the PIN dialog is open: what to do once the PIN is right.
-  const [afterPin, setAfterPin] = useState<{ run: () => void } | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -28,7 +27,6 @@ export default function MenuAdmin() {
     load()
   }, [load])
 
-  /** Runs an owner action. If the PIN has expired, asks for it and runs it again. */
   async function asOwner(action: () => Promise<unknown>, onError: (msg: string) => void = setError) {
     setBusy(true)
     onError('')
@@ -36,11 +34,7 @@ export default function MenuAdmin() {
       await action()
       await load()
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'owner_required') {
-        setAfterPin({ run: () => asOwner(action, onError) })
-      } else {
-        onError(errorText(e))
-      }
+      onError(errorText(e))
     } finally {
       setBusy(false)
     }
@@ -74,18 +68,9 @@ export default function MenuAdmin() {
             <h2>เมนู {active.length} อย่าง</h2>
             <p className="soft">ปิดสวิตช์เมื่อของหมด ลูกค้าจะสั่งเมนูนั้นไม่ได้</p>
           </div>
-          {owner ? (
-            <div className="actions">
-              <button className="quiet" onClick={() => asOwner(api.ownerLogout)}>
-                แก้เสร็จแล้ว
-              </button>
-              <button className="main" onClick={() => setEditing('new')}>
-                เพิ่มเมนู
-              </button>
-            </div>
-          ) : (
-            <button className="quiet" onClick={() => setAfterPin({ run: load })}>
-              แก้ไขเมนู
+          {owner && (
+            <button className="main" onClick={() => setEditing('new')}>
+              เพิ่มเมนู
             </button>
           )}
         </div>
@@ -94,10 +79,11 @@ export default function MenuAdmin() {
             {error}
           </p>
         )}
-        {active.length === 0 && <p className="empty">ยังไม่มีเมนู กดแก้ไขเมนูแล้วเพิ่มจานแรกได้เลย</p>}
+        {active.length === 0 && <p className="empty">{owner ? 'ยังไม่มีเมนู กดเพิ่มเมนูได้เลย' : 'ยังไม่มีเมนู เจ้าของร้านเพิ่มได้โดยเข้าด้วย PIN เจ้าของ'}</p>}
         <ul className="stock">
           {active.map((m, i) => (
             <li key={m.id} className={m.is_available ? '' : 'off'}>
+              {m.photo && <img className="thumb" src={photoUrl(m.photo)} alt="" loading="lazy" />}
               <div className="grow">
                 <strong>{m.name}</strong>
                 <span className="soft">
@@ -151,10 +137,14 @@ export default function MenuAdmin() {
           item={editing === 'new' ? null : editing}
           busy={busy}
           onClose={() => setEditing(null)}
-          onSave={(input, onError) =>
+          onSave={(input, photo, onError) =>
             asOwner(async () => {
-              if (editing === 'new') await api.ownerCreateMenu(input)
-              else await api.ownerUpdateMenu(editing.id, input)
+              const saved = editing === 'new' ? await api.ownerCreateMenu(input) : await api.ownerUpdateMenu(editing.id, input)
+              if (photo !== undefined) {
+                // The dish exists by now. If the photo fails, trying again must not add the dish twice.
+                setEditing(saved)
+                await api.ownerSetPhoto(saved.id, photo)
+              }
               setEditing(null)
             }, onError)
           }
@@ -166,53 +156,12 @@ export default function MenuAdmin() {
           }
         />
       )}
-      {afterPin && (
-        <OwnerPin
-          onCancel={() => setAfterPin(null)}
-          onDone={() => {
-            setAfterPin(null)
-            afterPin.run()
-          }}
-        />
-      )}
     </div>
   )
 }
 
-function OwnerPin({ onDone, onCancel }: { onDone: () => void; onCancel: () => void }) {
-  const [pin, setPin] = useState('')
-  const [error, setError] = useState('')
-  async function submit(e: React.FormEvent) {
-    e.preventDefault()
-    try {
-      await api.ownerLogin(pin)
-      onDone()
-    } catch (err) {
-      setPin('')
-      setError(errorText(err))
-    }
-  }
-  return (
-    <Sheet title="PIN เจ้าของร้าน" onClose={onCancel}>
-      <form onSubmit={submit}>
-        <label className="field">
-          <span>ใส่ PIN เพื่อแก้ไขเมนู ปลดล็อกได้ครั้งละ 15 นาที</span>
-          <input type="password" autoComplete="off" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
-        </label>
-        {error && (
-          <p className="urgent" role="alert">
-            {error}
-          </p>
-        )}
-        <div className="sheet-foot">
-          <button className="main big">ปลดล็อก</button>
-        </div>
-      </form>
-    </Sheet>
-  )
-}
-
 type OnError = (msg: string) => void
+type PhotoChange = Blob | null | undefined // a new one, taken away, or left as it is
 
 function DishForm({
   item,
@@ -224,7 +173,7 @@ function DishForm({
   item: MenuItem | null
   busy: boolean
   onClose: () => void
-  onSave: (input: MenuInput, onError: OnError) => void
+  onSave: (input: MenuInput, photo: PhotoChange, onError: OnError) => void
   onDelete: (item: MenuItem, onError: OnError) => void
 }) {
   const [name, setName] = useState(item?.name ?? '')
@@ -235,6 +184,27 @@ function DishForm({
   const [limit, setLimit] = useState(String(item?.daily_limit ?? ''))
   const [error, setError] = useState('')
   const [deleting, setDeleting] = useState(false)
+  const [photo, setPhoto] = useState<PhotoChange>(undefined)
+  const [preview, setPreview] = useState('') // address of the new photo, only in this browser
+  useEffect(() => {
+    if (!photo) return setPreview('')
+    const url = URL.createObjectURL(photo)
+    setPreview(url)
+    return () => URL.revokeObjectURL(url)
+  }, [photo])
+  const picture = photo === undefined ? item?.photo && photoUrl(item.photo) : preview
+
+  async function choosePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = '' // the same file can be chosen again
+    if (!file) return
+    setError('')
+    try {
+      setPhoto(await shrinkPhoto(file))
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }
 
   const withTyped = () => {
     const o = option.trim()
@@ -257,6 +227,7 @@ function DishForm({
         options: withTyped(), // typed but not added yet: they clearly meant it
         daily_limit: limited ? Number(limit) : null,
       },
+      photo,
       setError,
     )
   }
@@ -288,6 +259,23 @@ function DishForm({
           <span>ราคา (บาท)</span>
           <input className="short" inputMode="decimal" value={price} required onChange={(e) => setPrice(e.target.value)} />
         </label>
+
+        <div className="field">
+          <span>รูปอาหาร (ไม่บังคับ)</span>
+          {picture && <img className="photo" src={picture} alt="รูปที่ลูกค้าจะเห็น" />}
+          <div className="actions">
+            {/* The label is the button: the browser's own file button cannot be translated. */}
+            <label className="quiet file">
+              {picture ? 'เปลี่ยนรูป' : 'เลือกรูป'}
+              <input id="dish-photo" type="file" accept="image/*" onChange={choosePhoto} />
+            </label>
+            {picture && (
+              <button type="button" className="text" onClick={() => setPhoto(null)}>
+                เอารูปออก
+              </button>
+            )}
+          </div>
+        </div>
 
         <div className="field">
           <label htmlFor="dish-option">ตัวเลือกให้ลูกค้า ไม่คิดเงินเพิ่ม เช่น ไม่เผ็ด</label>

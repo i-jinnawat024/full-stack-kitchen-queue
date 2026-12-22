@@ -55,7 +55,7 @@ export interface Req {
 export const api = (path: string, r: Req = {}) =>
   worker.fetch((r.origin ?? 'http://localhost') + path, {
     method: r.method ?? 'GET',
-    body: r.body === undefined ? undefined : typeof r.body === 'string' ? r.body : JSON.stringify(r.body),
+    body: r.body === undefined ? undefined : typeof r.body === 'string' || r.body instanceof Uint8Array ? (r.body as BodyInit) : JSON.stringify(r.body),
     headers: {
       ...(r.user && { 'X-Dev-User': r.user }),
       ...(r.cookie && { Cookie: r.cookie }),
