@@ -441,5 +441,5 @@ it('runs each migration once', () =>
     dish(s)
     s.migrate()
     expect(s.menuForShop()).toHaveLength(1)
-    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }])
+    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }])
   }))

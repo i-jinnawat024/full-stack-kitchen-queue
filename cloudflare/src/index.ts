@@ -62,6 +62,8 @@ async function shop<M extends ShopMethod>(c: Ctx, method: M, ...args: Parameters
 
 // ---- input ----
 
+const MAX_BACKUP_LINE = 16 * 1024 * 1024 // 200 orders, each as long as an order can be
+
 async function readBody(req: Request, limit: number): Promise<Uint8Array> {
   const chunks: Uint8Array[] = []
   let size = 0
@@ -177,7 +179,8 @@ const logout: Handler = async (c) => {
   endSession(c, 'owner')
   return noContent()
 }
-const shopSettings = async (c: Ctx) => json({ ...(await shop(c, 'shopStatus')), is_owner: isOwner(c) })
+const shopSettings = async (c: Ctx) =>
+  json({ ...(await shop(c, 'shopStatus')), is_owner: isOwner(c), ...(isOwner(c) && { backup_at: iso(await shop(c, 'backupAt')) }) })
 
 // ---- routes ----
 
@@ -204,6 +207,40 @@ const createOrder: Handler = async (c) => {
     expectedTotal: b.expected_total_satang ?? undefined,
   })
   return json(customerJson(c.cfg, order), created ? 201 : 200)
+}
+
+/** The whole shop as one file, a JSON object per line. Sent as it is read, so its size does not matter. */
+async function* backupLines(c: Ctx): AsyncGenerator<string> {
+  const { header, menu, photos, until } = await shop(c, 'backupStart')
+  yield header
+  for (const id of photos) yield await shop(c, 'backupPhoto', id) // before the dishes that point at them
+  yield menu
+  let count = 0
+  for (let after = 0; ;) {
+    const page = await shop(c, 'backupOrders', after, until)
+    if (page.count === 0) break
+    yield page.text
+    count += page.count
+    after = page.last
+  }
+  yield await shop(c, 'backupEnd', count)
+}
+const backup: Handler = async (c) => {
+  const lines = backupLines(c)
+  const first = await lines.next() // a refusal must still be an error answer, not a broken file
+  const encoder = new TextEncoder()
+  const body = new ReadableStream<Uint8Array>({
+    start: (out) => out.enqueue(encoder.encode(first.value as string)),
+    async pull(out) {
+      const { value, done } = await lines.next()
+      if (done) out.close()
+      else out.enqueue(encoder.encode(value))
+    },
+  })
+  const day = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10)
+  return new Response(body, {
+    headers: { 'Content-Type': 'application/jsonl', 'Content-Disposition': `attachment; filename="shop-backup-${day}.jsonl"` },
+  })
 }
 
 const webhook: Handler = async (c) => {
@@ -312,6 +349,16 @@ const routes: Record<string, Handler> = {
     const period = PERIODS.find((p) => p === (q.get('period') ?? 'day'))
     if (!period) throw invalid('period must be day, week or month')
     return json(await shop(c, 'sales', period, q.get('date') ?? undefined))
+  }),
+  'GET /api/shop/backup': owner(backup),
+  'POST /api/shop/restore': owner(async (c) => {
+    const b = await input<{ version: number; at: number; replace: boolean }>(c.req, { version: is.int, at: is.int, replace: is.bool })
+    if (!b.version || !b.at) throw badJson()
+    return json(await shop(c, 'restoreStart', b.version, b.at, b.replace ?? false))
+  }),
+  'POST /api/shop/restore/line': owner(async (c) => {
+    await shop(c, 'restoreLine', new TextDecoder().decode(await readBody(c.req, MAX_BACKUP_LINE)))
+    return noContent()
   }),
   'POST /api/shop/menu': owner(async (c) => json(await shop(c, 'createMenuItem', await menuInput(c.req)), 201)),
   'PUT /api/shop/menu/{id}': owner(async (c) =>

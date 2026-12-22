@@ -562,6 +562,8 @@ const toMinute = (hhmm: string) => {
   return h * 60 + m
 }
 
+const BACKUP_DAYS = 7 // older than this, the settings page asks for a new one
+
 function Settings({
   shop,
   onChange,
@@ -575,6 +577,8 @@ function Settings({
 }) {
   const [from, setFrom] = useState(minuteToClock(shop.open_minute))
   const [to, setTo] = useState(minuteToClock(shop.close_minute))
+  const [now] = useState(() => Date.now())
+  const backupDays = shop.backup_at ? Math.max(0, Math.floor((now - Date.parse(shop.backup_at)) / 86_400_000)) : null
   const changed = from !== minuteToClock(shop.open_minute) || to !== minuteToClock(shop.close_minute)
   return (
     <div className="settings">
@@ -626,6 +630,27 @@ function Settings({
           </button>
         )}
       </section>
+      {shop.is_owner && (
+        <section>
+          <div className="row">
+            <div>
+              <h2>สำรองข้อมูล</h2>
+              <p className="soft">เมนู รูป ออเดอร์ และยอดขายทั้งหมดในไฟล์เดียว ในไฟล์มีชื่อลูกค้า อย่าส่งต่อให้คนอื่น</p>
+            </div>
+            {/* A plain link: the browser saves it straight to disk, however large it is. */}
+            <a className="quiet" href="/api/shop/backup" download>
+              ดาวน์โหลด
+            </a>
+          </div>
+          <p className={`backup-age ${backupDays === null || backupDays >= BACKUP_DAYS ? 'urgent' : 'soft'}`}>
+            {backupDays === null
+              ? 'ยังไม่เคยสำรอง ถ้าข้อมูลหายจะกู้คืนไม่ได้'
+              : backupDays === 0
+                ? 'สำรองล่าสุดภายใน 24 ชั่วโมงนี้'
+                : `สำรองล่าสุดเมื่อ ${backupDays} วันก่อน${backupDays >= BACKUP_DAYS ? ' ควรสำรองใหม่' : ''}`}
+          </p>
+        </section>
+      )}
     </div>
   )
 }

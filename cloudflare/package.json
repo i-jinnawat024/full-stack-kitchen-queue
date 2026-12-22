@@ -8,6 +8,8 @@
     "setup": "node scripts/setup.mjs",
     "check": "tsc --noEmit",
     "test": "vitest run",
+    "backup": "node scripts/backup.mjs backup",
+    "restore": "node scripts/backup.mjs restore",
     "deploy": "node scripts/deploy.mjs"
   },
   "devDependencies": {
