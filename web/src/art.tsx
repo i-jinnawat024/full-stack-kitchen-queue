@@ -98,6 +98,48 @@ export function OrderScene({ status }: { status: Status }) {
   )
 }
 
+/** Beside the queue while something is being cooked. */
+export function LittleWok() {
+  return (
+    <svg className="little-wok" viewBox="76 44 184 100" aria-hidden="true">
+      <g className="toss">
+        <rect className="bit pork" x="118" y="58" width="17" height="11" rx="4" />
+        <path className="bit leaf" d="M140 66c2-10 12-12 18-10-1 8-8 14-18 10z" />
+        <circle className="bit chili" cx="170" cy="63" r="5" />
+      </g>
+      <g className="wok tossing">
+        <path className="handle" d="M206 70 252 56" />
+        <path className="pan" d="M88 66h124c-2 26-24 42-62 42s-60-16-62-42z" />
+        <path className="pan-rim" d="M86 66h128" />
+      </g>
+    </svg>
+  )
+}
+
+/** Nothing to cook: the shop's cat has the stool to itself. */
+export function CatNap() {
+  return (
+    <svg className="cat-nap" viewBox="10 -14 200 240" aria-hidden="true">
+      <Stool />
+      <g className="cat">
+        <path className="tail" d="M154 48c20 2 24 20 14 34-5 8-3 16 4 18" />
+        <g className="breath">
+          <path className="fur" d="M60 61c-6-30 20-47 54-47 32 0 52 19 48 47z" />
+          <path className="patch" d="M112 14c22-1 41 8 48 25-16 6-41-2-48-25z" />
+          <path className="haunch" d="M118 60c-2-18 10-28 24-26" />
+        </g>
+        <path className="fur" d="m42 28 5-17 14 9h10l14-9 4 17c5 18-5 33-23 33s-29-15-24-33z" />
+        <path className="patch" d="m42 28 5-17 14 9c-1 8-8 14-19 13z" />
+        <path className="face" d="M51 40q4 4 8 0M72 40q4 4 8 0M63 46h5l-2.500 3zM40 45l-10-2M40 50l-10 2M91 45l10-2M91 50l10 2" />
+      </g>
+      <g className="snore">
+        <path d="M96 4h9l-9 10h9" />
+        <path d="M112 -10h7l-7 8h7" />
+      </g>
+    </svg>
+  )
+}
+
 /** Stands in for a photo the shop has not taken yet. */
 export function EmptyPlate() {
   return (
