@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { api, ApiError, baht, errorText, hoursText, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { api, ApiError, baht, errorText, hoursText, msUntilOpening, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
 import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
+import { ClosedSign } from './ClosedSign'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -137,6 +138,14 @@ function Ordering({ session }: { session: Session }) {
   useEffect(() => {
     if (waiting) isFriend().then(setFriend)
   }, [waiting])
+
+  // A page left open must not go on saying "closed" after the shop has opened.
+  useEffect(() => {
+    if (!shop || shop.open || !shop.accepting_orders) return
+    // Up to a minute late, so that everyone waiting does not ask at once.
+    const t = setTimeout(() => loadShop().catch(() => {}), msUntilOpening(shop) + 2_000 + Math.random() * 58_000)
+    return () => clearTimeout(t)
+  }, [shop, loadShop])
 
   const total = cart.reduce((s, l) => s + l.item.price_satang * l.qty, 0)
   const count = cart.reduce((s, l) => s + l.qty, 0)
@@ -354,13 +363,18 @@ function Ordering({ session }: { session: Session }) {
 
   return (
     <main className="customer">
-      <header className="sign">
-        <div>
-          <h1>{SHOP_NAME}</h1>
-          <p>{!shop.open ? closedText : waiting ? `เปิด ${hoursText(shop)}` : shop.queue > 0 ? `ตอนนี้มี ${shop.queue} คิวรออยู่` : 'ไม่มีคิวรอ สั่งได้เลย'}</p>
-        </div>
-        {session.mode === 'dev' && <span className="tag">ทดสอบ: {session.name}</span>}
-      </header>
+      {/* Someone waiting for food needs their queue number first, so the big sign stays away. */}
+      {!shop.open && bills.length === 0 ? (
+        <ClosedSign name={SHOP_NAME} shop={shop} tag={session.mode === 'dev' ? `ทดสอบ: ${session.name}` : undefined} />
+      ) : (
+        <header className="sign">
+          <div>
+            <h1>{SHOP_NAME}</h1>
+            <p>{!shop.open ? closedText : waiting ? `เปิด ${hoursText(shop)}` : shop.queue > 0 ? `ตอนนี้มี ${shop.queue} คิวรออยู่` : 'ไม่มีคิวรอ สั่งได้เลย'}</p>
+          </div>
+          {session.mode === 'dev' && <span className="tag">ทดสอบ: {session.name}</span>}
+        </header>
+      )}
 
       {errorNote}
       {bills.length > 0 && (
@@ -389,6 +403,7 @@ function Ordering({ session }: { session: Session }) {
 
       <section className="sheet-paper">
         <h2>{bills.length > 0 ? 'สั่งเพิ่ม' : 'เมนู'}</h2>
+        {!shop.open && menu.length > 0 && <p className="soft">ดูเมนูไว้ก่อนได้ ตอนนี้ยังสั่งไม่ได้</p>}
         {menu.length === 0 && <p className="soft">ร้านยังไม่ได้ลงเมนู</p>}
         <ul className="menu">
           {menu.map((m) => {
