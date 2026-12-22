@@ -27,8 +27,6 @@ func TestNilMetricsIsSafe(t *testing.T) {
 	m.ObserveHTTP("GET /x", "GET", 200, time.Millisecond)
 	m.HTTPError("GET /x", "boom")
 	m.OrderCreated("cash")
-	m.ChatOutcome("draft")
-	m.ChatTokens(1, 2)
 	m.RegisterPool(nil)
 	m.RegisterQueues(nil, nil, nil, nil)
 	m.RegisterOps(nil)
@@ -40,8 +38,6 @@ func TestHTTPAndBusinessCounters(t *testing.T) {
 	m.ObserveHTTP("", "GET", 404, time.Millisecond) // not matched by any route
 	m.HTTPError("POST /api/orders", "slot_full")
 	m.OrderCreated("promptpay")
-	m.ChatOutcome("model_error")
-	m.ChatTokens(700, 40)
 
 	out := scrape(t, m)
 	for _, want := range []string{
@@ -49,9 +45,6 @@ func TestHTTPAndBusinessCounters(t *testing.T) {
 		`http_request_duration_seconds_count{method="GET",route="unmatched",status="404"} 1`,
 		`http_errors_total{code="slot_full",route="POST /api/orders"} 1`,
 		`orders_created_total{payment="promptpay"} 1`,
-		`chat_order_messages_total{outcome="model_error"} 1`,
-		`chat_order_tokens_total{direction="input"} 700`,
-		`chat_order_tokens_total{direction="output"} 40`,
 		`go_goroutines`,
 	} {
 		if !strings.Contains(out, want) {

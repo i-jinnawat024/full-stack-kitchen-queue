@@ -8,12 +8,12 @@ export default defineConfig({
     // LIFF needs HTTPS, so in development you reach Vite through a tunnel
     // (cloudflared / ngrok). Allow any host name the tunnel gives you.
     allowedHosts: true,
-    // Same origin for the browser: /api goes to the Go server. This keeps
-    // the shop cookie simple (no CORS) and SSE streams through untouched.
+    // Same origin for the browser: /api goes to the Worker (npm run dev in
+    // cloudflare/). This keeps the shop cookie simple (no CORS).
     proxy: {
-      '/api': 'http://localhost:8080',
-      '/webhook': 'http://localhost:8080',
-      '/healthz': 'http://localhost:8080',
+      '/api': { target: 'http://localhost:8787', ws: true },
+      '/webhook': 'http://localhost:8787',
+      '/healthz': 'http://localhost:8787',
     },
   },
 })

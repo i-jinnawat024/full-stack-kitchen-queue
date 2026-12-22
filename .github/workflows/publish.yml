@@ -1,17 +1,15 @@
 name: publish-image
 
-# Builds the production image on a runner with enough memory (compiling the
-# Anthropic SDK needs more than 2 GB) and publishes it to GitHub Container
+# Builds the production image on a CI runner and publishes it to GitHub Container
 # Registry, so the server only ever pulls: it never compiles anything.
 #
-# Runs when main changes (a release) or when you tag one (git tag v1.2.0 && git push --tags).
+# Only by hand for now. The image packs web/ with the old Go backend, and since the
+# shop moved to cloudflare/ those two no longer work together: customers could not order.
 # Needs two repository VARIABLES (Settings > Secrets and variables > Actions > Variables):
 #   VITE_LIFF_ID     your LIFF id. It is compiled into the web bundle (public, not a secret)
 #   VITE_SHOP_NAME   optional, the shop's name shown in the page header
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read

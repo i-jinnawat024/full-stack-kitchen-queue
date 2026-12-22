@@ -22,9 +22,6 @@ COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 COPY backend/ ./
 # Static binary (no cgo), debug info stripped; migrations are embedded in it.
-# Compiling the Anthropic SDK needs a lot of memory: this step was killed in a
-# Docker VM with 1.9 GB, so give Docker Desktop 4 GB or more, or build in CI
-# (.github/workflows/ci.yml does) and pull the image on the server.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
 
 FROM gcr.io/distroless/static-debian12:nonroot

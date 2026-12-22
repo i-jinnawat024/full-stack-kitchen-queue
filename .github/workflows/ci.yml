@@ -5,6 +5,9 @@ on:
     branches: [main, dev]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -55,9 +58,91 @@ jobs:
       - run: npm run build
         working-directory: web
 
+  cloudflare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - run: npm ci
+        working-directory: cloudflare
+      - run: npm run check
+        working-directory: cloudflare
+      - run: npm test
+        working-directory: cloudflare
+
   image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: build the production image
         run: docker build -t line-food-order .
+
+  # Puts the shop on Cloudflare. Only what is pushed to main, and only after its
+  # checks. One-time setup: cloudflare/README.md, "Deploy อัตโนมัติ".
+  # The shop's own secrets (LINE, PINs) are not on GitHub: a deploy without them
+  # leaves the ones on Cloudflare as they are.
+  deploy:
+    needs: [web, cloudflare]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash # with pipefail: a failed deploy must not pass because of the pipe after it
+    concurrency:
+      group: deploy
+      cancel-in-progress: false # never stop one halfway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            cloudflare/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npm ci
+        working-directory: cloudflare
+      - name: build the web page
+        working-directory: web
+        env:
+          VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
+          VITE_SHOP_NAME: ${{ vars.VITE_SHOP_NAME }}
+        run: |
+          # Without it the page builds, but no customer can log in.
+          test -n "$VITE_LIFF_ID" || { echo "::error::Set the repository variable VITE_LIFF_ID"; exit 1; }
+          npm run build
+      - name: deploy
+        id: deploy
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler deploy | tee deploy.log
+          url=$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1 || true)
+          test -n "$url" || { echo "::error::Deployed, but could not read the address"; exit 1; }
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - name: check the live shop
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          # The new page is up, and the Worker has its settings and its database.
+          page=$(grep -oE 'assets/index-[^"]+\.js' web/dist/index.html)
+          for _ in $(seq 30); do
+            health=$(curl -s -m 10 "$URL/healthz" || true)
+            live=$(curl -s -m 10 "$URL/" || true)
+            if [[ "$health" == *'"ok"'* && "$live" == *"$page"* ]]; then
+              echo "$URL is up with $page"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::$URL is not right after the deploy. /healthz says: ${health:0:500}"
+          exit 1

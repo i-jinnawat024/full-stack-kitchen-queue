@@ -12,11 +12,19 @@ export interface MenuItem {
   name: string
   price_satang: number
   is_available: boolean
-  prep_load: number // kitchen effort per portion; 0 for drinks
   daily_limit: number | null
   sold_today: number
   remaining: number | null
   options: string[]
+  deleted?: boolean // removed by the owner; only the shop's list has these
+}
+
+/** What the owner fills in for a dish. */
+export interface MenuInput {
+  name: string
+  price_satang: number
+  options: string[]
+  daily_limit: number | null
 }
 
 export interface OrderItem {
@@ -35,48 +43,31 @@ export interface Order {
   status: Status
   total_satang: number
   note: string
-  pickup_at: string
   payment_method: PaymentMethod
   pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
   paid_at?: string
+  seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
+  idempotency_key?: string // customer only: the key of the cart it came from
+  ahead?: number // customer only: orders in front of this one
+  ready_notice?: 'PENDING' | 'SENT' | 'FAILED' | null // shop only: the LINE message that the food is ready
   items: OrderItem[]
   created_at: string
   updated_at: string
 }
 
-export interface CustomerSlot {
-  start: string
-  remaining: number
-  available: boolean
-}
-
-export interface ShopSlot extends CustomerSlot {
-  load: number
-  capacity: number
-}
-
-export interface ShopSettings {
-  accepting_orders: boolean
-  slot_capacity: number
+export interface ShopStatus {
+  open: boolean // taking orders right now: switched on and inside opening hours
+  queue: number // orders the kitchen still has to finish
+  accepting_orders: boolean // the shop's own switch
   open_minute: number
-  close_minute: number
-  min_lead_minutes: number
+  close_minute: number // the same as open_minute: never closes
 }
 
 export interface CartLine {
   menu_item_id: number
   qty: number
   options: string[]
-}
-
-/** A cart suggested from the customer's chat message. Nothing is reserved. */
-export interface Draft {
-  id: string
-  lines: CartLine[]
-  note: string
-  pickup_hint: string // "HH:MM" or ""
-  expires_at: string
 }
 
 export class ApiError extends Error {
@@ -89,12 +80,20 @@ export class ApiError extends Error {
   }
 }
 
+// Without an answer by now there will be none. Longer than the server's own wait for LINE.
+const TIMEOUT_MS = 20_000
+
 type HeaderSource = () => Promise<Record<string, string>>
 let authHeaders: HeaderSource = async () => ({})
+let loginRefused = async () => {}
 
-/** Set once at startup: LIFF bearer token, or X-Dev-User in dev mode. */
-export function setAuthHeaders(fn: HeaderSource) {
+/**
+ * Set once at startup: LIFF bearer token, or X-Dev-User in dev mode. `refused`
+ * runs when the server does not accept them, before the request fails.
+ */
+export function setAuthHeaders(fn: HeaderSource, refused = async () => {}) {
   authHeaders = fn
+  loginRefused = refused
 }
 
 async function request<T>(
@@ -103,16 +102,25 @@ async function request<T>(
   body?: unknown,
   extraHeaders: Record<string, string> = {},
 ): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(await authHeaders()),
-      ...extraHeaders,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: 'same-origin',
-  })
+  const headers = { 'Content-Type': 'application/json', ...(await authHeaders()), ...extraHeaders }
+  const giveUp = new AbortController()
+  const timer = setTimeout(() => giveUp.abort(new Error('ไม่ได้รับคำตอบจากร้าน ตรวจอินเทอร์เน็ตแล้วลองใหม่')), TIMEOUT_MS)
+  try {
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      signal: giveUp.signal,
+    })
+    if (res.status === 401) await loginRefused()
+    return await answer<T>(res)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function answer<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let code = 'error'
     let message = `เกิดข้อผิดพลาด (${res.status})`
@@ -126,36 +134,25 @@ async function request<T>(
     throw new ApiError(res.status, code, message)
   }
   if (res.status === 204) return undefined as T
-  return res.json() as Promise<T>
+  return (await res.json()) as T
 }
 
 export const api = {
   menu: () => request<{ items: MenuItem[] }>('GET', '/api/menu'),
-  slots: () =>
-    request<{
-      accepting_orders: boolean
-      open_minute: number
-      close_minute: number
-      slots: CustomerSlot[]
-      payment_methods: PaymentMethod[]
-      pay_within_secs: number
-    }>('GET', '/api/slots'),
+  status: () => request<ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: number }>('GET', '/api/status'),
   createOrder: (
     items: CartLine[],
     note: string,
-    pickupAt: string,
     payment: PaymentMethod,
+    expectedTotal: number, // what the confirm button said; refused if a price has changed since
     idempotencyKey: string,
   ) =>
     request<Order>(
       'POST',
       '/api/orders',
-      { items, note, pickup_at: pickupAt, payment_method: payment },
+      { items, note, payment_method: payment, expected_total_satang: expectedTotal },
       { 'Idempotency-Key': idempotencyKey },
     ),
-  draft: (id: string) => request<Draft>('GET', `/api/drafts/${encodeURIComponent(id)}`),
-  /** Dev only: type what a customer would send in LINE and read the bot's reply. */
-  devChat: (text: string) => request<{ reply: string }>('POST', '/api/dev/chat', { text }),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
@@ -163,34 +160,53 @@ export const api = {
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
-  shopSettings: () => request<{ settings: ShopSettings; slots: ShopSlot[] }>('GET', '/api/shop/settings'),
-  shopUpdateSettings: (patch: { accepting_orders?: boolean; slot_capacity?: number }) =>
-    request<ShopSettings>('PATCH', '/api/shop/settings', patch),
-  shopMenu: () => request<{ items: MenuItem[] }>('GET', '/api/shop/menu'),
+  shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
+  shopSettings: () => request<ShopStatus>('GET', '/api/shop/settings'),
+  shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute'>>) =>
+    request<ShopStatus>('PATCH', '/api/shop/settings', patch),
+  shopMenu: () => request<{ items: MenuItem[]; is_owner: boolean }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
+
+  // These need the owner's PIN; without it they fail with code 'owner_required'.
+  ownerLogin: (pin: string) => request<void>('POST', '/api/shop/owner', { pin }),
+  ownerLogout: () => request<void>('DELETE', '/api/shop/owner'),
+  ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
+  ownerUpdateMenu: (id: number, input: MenuInput) => request<MenuItem>('PUT', `/api/shop/menu/${id}`, input),
+  ownerDeleteMenu: (id: number) => request<MenuItem>('DELETE', `/api/shop/menu/${id}`),
+  ownerRestoreMenu: (id: number) => request<MenuItem>('POST', `/api/shop/menu/${id}/restore`),
+  ownerReorderMenu: (ids: number[]) => request<void>('PUT', '/api/shop/menu-order', { ids }),
 }
 
 export const baht = (satang: number) =>
-  (satang / 100).toLocaleString('th-TH', { maximumFractionDigits: 2 }) + ' ฿'
-
-export const statusLabel: Record<Status, string> = {
-  PENDING_PAYMENT: 'รอชำระเงิน',
-  CONFIRMED: 'รับออเดอร์แล้ว',
-  PREPARING: 'กำลังทำ',
-  READY: 'พร้อมรับ',
-  PICKED_UP: 'รับแล้ว',
-  CANCELLED: 'ยกเลิก',
-  EXPIRED: 'หมดเวลา',
-}
+  (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0 }) + ' ฿'
 
 /** "12:15" in the viewer's time zone. The shop and its customers share one. */
 export const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
 
+/** The shop day a moment belongs to, as on the server: it turns over at 5 in the morning. */
+const shopDay = (ms: number) => new Date(ms - 5 * 3_600_000).toDateString()
+/** "21 ธ.ค. 18:40" for an order from an earlier shop day, whose number may be in use again today; otherwise ''. */
+export const oldOrderDate = (o: Order, now: number) =>
+  shopDay(Date.parse(o.created_at)) === shopDay(now)
+    ? ''
+    : `${new Date(o.created_at).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })} ${clock(o.created_at)}`
+
 /** 600 -> "10:00" */
 export const minuteToClock = (m: number) =>
   `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 
-export const timeOf = (iso: string) =>
-  new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+export const hoursText = (s: ShopStatus) =>
+  s.open_minute === s.close_minute ? 'ตลอดเวลา' : `${minuteToClock(s.open_minute)}–${minuteToClock(s.close_minute)} น.`
+
+/** How long until the clock next shows the opening time. */
+export function msUntilOpening(s: ShopStatus): number {
+  const now = new Date()
+  const at = new Date(now)
+  at.setHours(0, s.open_minute, 0, 0)
+  if (at <= now) at.setDate(at.getDate() + 1)
+  return at.getTime() - now.getTime()
+}
+
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))

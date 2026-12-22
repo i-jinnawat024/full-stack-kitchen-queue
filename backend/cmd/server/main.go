@@ -17,29 +17,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/time/rate"
 
 	"lineorder/internal/config"
 	"lineorder/internal/httpapi"
 	"lineorder/internal/line"
-	"lineorder/internal/nlorder"
 	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
 	"lineorder/internal/service"
 	"lineorder/internal/store"
 	"lineorder/internal/worker"
 )
-
-// httpChat turns a possibly-nil *Service into an interface value that is truly
-// nil when chat ordering is off (a nil pointer inside an interface is not nil).
-func httpChat(c *nlorder.Service) httpapi.ChatReplier {
-	if c == nil {
-		return nil
-	}
-	return c
-}
 
 func main() {
 	// `server healthcheck` is for the container's HEALTHCHECK: the final image
@@ -70,7 +58,7 @@ func run(log *slog.Logger) error {
 	}
 	if cfg.DevAuth {
 		log.Warn("DEV_AUTH is on: anyone can act as any customer. Local development only.",
-			"shop_pin", cfg.ShopPIN)
+			"shop_pin", cfg.ShopPIN, "owner_pin", cfg.OwnerPIN)
 	}
 
 	st, err := store.New(ctx, cfg.DatabaseURL, cfg.Location)
@@ -129,34 +117,6 @@ func run(log *slog.Logger) error {
 		metrics.RegisterBackup(cfg.BackupStatusFile)
 	}
 
-	// Ordering by chat message. Without a key the shop works exactly as in
-	// Phase 2: any chat is answered with the ordering link.
-	var chat *nlorder.Service
-	if cfg.AnthropicAPIKey != "" {
-		claude := nlorder.NewClaude(cfg.AnthropicModel, option.WithAPIKey(cfg.AnthropicAPIKey))
-		// Token counts only, never the customer's text: this is how the bill is watched.
-		claude.OnUsage = func(in, out int64) {
-			log.Info("chat order model call", "input_tokens", in, "output_tokens", out)
-			metrics.ChatTokens(in, out)
-		}
-		chat = &nlorder.Service{
-			Extractor: claude,
-			Menu:      st,
-			Drafts:    st,
-			LiffURL:   liffURL,
-			Loc:       cfg.Location,
-			Log:       log,
-			// One customer: 3 messages at once, then one every 10 s.
-			PerUser: nlorder.NewUserLimiter(10*time.Second, 3),
-			// The whole shop: at most 2 model calls a second (burst 10), which caps the bill.
-			Global:    rate.NewLimiter(2, 10),
-			OnOutcome: metrics.ChatOutcome,
-		}
-		log.Info("chat ordering on", "model", cfg.AnthropicModel)
-	} else {
-		log.Info("ANTHROPIC_API_KEY not set: chat ordering is off, chats get the ordering link")
-	}
-
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewHandler(httpapi.Deps{
@@ -166,6 +126,7 @@ func run(log *slog.Logger) error {
 			Verifier:          verifier,
 			DevAuth:           cfg.DevAuth,
 			ShopPIN:           cfg.ShopPIN,
+			OwnerPIN:          cfg.OwnerPIN,
 			SessionSecret:     cfg.SessionSecret,
 			LineChannelSecret: cfg.LineChannelSecret,
 			WebhookEvents:     webhookEvents,
@@ -174,7 +135,6 @@ func run(log *slog.Logger) error {
 			WebDir:            cfg.WebDir,
 			PromptPayID:       cfg.PromptPayID,
 			PayWithin:         cfg.PendingPaymentTTL,
-			Chat:              httpChat(chat),
 			Metrics:           metrics,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -197,9 +157,15 @@ func run(log *slog.Logger) error {
 	g.Go(func() error { return notifier.Run(gctx) })
 	g.Go(func() error {
 		w := &worker.WebhookWorker{Store: st, Replier: replier, LiffURL: liffURL, Workers: cfg.WebhookWorkers, Log: log}
-		w.Chat = httpChat(chat)
 		return w.Run(gctx, webhookEvents)
 	})
+	if len(cfg.ShopAlertUserIDs) > 0 {
+		g.Go(func() error {
+			return worker.RunUnseenAlerter(gctx, st, 30*time.Second, cfg.ShopAlertAfter, cfg.ShopAlertUserIDs, notifier.Wake, log)
+		})
+	} else {
+		log.Warn("SHOP_ALERT_LINE_USER_IDS not set: nobody is told when the kitchen screen misses an order")
+	}
 	g.Go(func() error { return worker.RunExpirer(gctx, orders, time.Minute, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.HTTPAddr)

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -561,5 +562,189 @@ func TestReadyQueuesOneNotification(t *testing.T) {
 	}
 	if _, err := s.ClaimNotification(ctx, time.Minute); !errors.Is(err, ErrNoJob) {
 		t.Fatalf("a leased job must not be claimed twice, got %v", err)
+	}
+}
+
+// An order stays "unseen" (and the kitchen keeps ringing) until the shop
+// acknowledges it or acts on it. A customer's own action never counts.
+func TestOrderIsUnseenUntilTheShopActs(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	itemID := addMenuItem(t, s, "ข้าวผัด", 5000, nil)
+	place := func(key string) order.Order {
+		t.Helper()
+		o, _, err := s.CreateOrder(ctx, newOrder(s, "U1", key, cart(itemID, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.SeenAt != nil {
+			t.Fatal("a new order must start unseen")
+		}
+		return o
+	}
+
+	acked := place("seen-key-1")
+	first, err := s.MarkSeen(ctx, acked.ID)
+	if err != nil || first.SeenAt == nil {
+		t.Fatalf("MarkSeen: seen_at=%v err=%v", first.SeenAt, err)
+	}
+	again, err := s.MarkSeen(ctx, acked.ID)
+	if err != nil || !again.SeenAt.Equal(*first.SeenAt) {
+		t.Fatalf("a second tap must keep the first time: %v then %v (err %v)", first.SeenAt, again.SeenAt, err)
+	}
+
+	started, err := s.Transition(ctx, place("seen-key-2").ID, order.StatusPreparing, order.Actor{Kind: order.ActorShop})
+	if err != nil || started.SeenAt == nil {
+		t.Fatalf("starting to cook implies the shop saw it: seen_at=%v err=%v", started.SeenAt, err)
+	}
+
+	cancelled, err := s.Transition(ctx, place("seen-key-3").ID, order.StatusCancelled,
+		order.Actor{Kind: order.ActorCustomer, LineUserID: "U1"})
+	if err != nil || cancelled.SeenAt != nil {
+		t.Fatalf("a customer's cancel is not the shop seeing it: seen_at=%v err=%v", cancelled.SeenAt, err)
+	}
+
+	if _, err := s.MarkSeen(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, order.ErrNotFound) {
+		t.Fatalf("unknown order: want ErrNotFound, got %v", err)
+	}
+}
+
+// The owner hears about an order once, only after the wait, and only if it is
+// still open and nobody in the shop acknowledged it.
+func TestOwnerIsAlertedOncePerUnseenOrder(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	itemID := addMenuItem(t, s, "ข้าวผัด", 5000, nil)
+	place := func(key string, age time.Duration) order.Order {
+		t.Helper()
+		o, _, err := s.CreateOrder(ctx, newOrder(s, "U1", key, cart(itemID, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.pool.Exec(ctx, `UPDATE orders SET created_at = now() - make_interval(secs => $2) WHERE id = $1::uuid`, o.ID, age.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	missed1, missed2 := place("alert-key-1", 5*time.Minute), place("alert-key-2", 4*time.Minute)
+	fresh := place("alert-key-3", time.Minute)
+	if _, err := s.MarkSeen(ctx, place("alert-key-4", 5*time.Minute).ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Transition(ctx, place("alert-key-5", 5*time.Minute).ID, order.StatusCancelled,
+		order.Actor{Kind: order.ActorCustomer, LineUserID: "U1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Several app instances ticking together must not alert twice.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	total := 0
+	for range 8 {
+		wg.Go(func() {
+			n, err := s.AlertUnseenOrders(ctx, 3*time.Minute, []string{"OWNER1", "OWNER2"})
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			total += n
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if total != 2 {
+		t.Fatalf("want the 2 missed orders alerted once, got %d", total)
+	}
+	for _, owner := range []string{"OWNER1", "OWNER2"} {
+		var text string
+		if err := s.pool.QueryRow(ctx, `SELECT COALESCE(string_agg(message, '|'), '') FROM notifications WHERE line_user_id = $1`, owner).Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range []order.Order{missed1, missed2} {
+			if strings.Count(text, "#"+o.OrderNo+" รับ 12:00 น.") != 1 {
+				t.Errorf("%s should hear about #%s exactly once: %q", owner, o.OrderNo, text)
+			}
+		}
+		if strings.Contains(text, "#"+fresh.OrderNo) {
+			t.Errorf("an order still within the wait must not be reported: %q", text)
+		}
+	}
+}
+
+func TestOwnerManagesTheMenu(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	first := addMenuItem(t, s, "ข้าวผัด", 5000, nil)
+
+	added, err := s.CreateMenuItem(ctx, order.MenuInput{Name: " ผัดไทย ", PriceSatang: 6000, PrepLoad: 1})
+	if err != nil || added.Name != "ผัดไทย" || !added.IsAvailable || added.Options == nil {
+		t.Fatalf("create: %+v, %v", added, err)
+	}
+	o, _, err := s.CreateOrder(ctx, newOrder(s, "U1", "menu-key-1", cart(added.ID, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The kitchen marks it sold out while the owner has the form open.
+	if _, err := s.SetMenuAvailability(ctx, added.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	edited, err := s.UpdateMenuItem(ctx, added.ID, order.MenuInput{Name: "ผัดไทยกุ้ง", PriceSatang: 8000, DailyLimit: ptr(3), PrepLoad: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.IsAvailable {
+		t.Error("saving the form must not put a sold-out dish back on sale")
+	}
+	if edited.SoldToday != 2 || *edited.Remaining != 1 {
+		t.Errorf("a new limit must know today's earlier sales: sold %d, remaining %d", edited.SoldToday, *edited.Remaining)
+	}
+	if old, _ := s.GetOrder(ctx, o.ID); old.TotalSatang != 12000 || old.Items[0].Name != "ผัดไทย" {
+		t.Errorf("an order already placed must not change: %+v", old)
+	}
+	if _, err := s.SetMenuAvailability(ctx, added.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The customer still sees the old price: refuse, and take nothing.
+	in := newOrder(s, "U1", "menu-key-2", cart(added.ID, 1))
+	in.ExpectedTotal = ptr(int64(6000))
+	var changed *order.PriceChangedError
+	if _, _, err := s.CreateOrder(ctx, in); !errors.As(err, &changed) {
+		t.Fatalf("want PriceChangedError, got %v", err)
+	}
+	if got := soldToday(t, s, added.ID); got != 2 {
+		t.Errorf("a refused order must not count as sold: %d", got)
+	}
+
+	if err := s.ReorderMenu(ctx, []int64{added.ID, first}); err != nil {
+		t.Fatal(err)
+	}
+	if menu, _ := s.ListMenu(ctx, true); len(menu) != 2 || menu[0].ID != added.ID {
+		t.Errorf("reorder: %+v", menu)
+	}
+
+	// Removed: gone for customers, unorderable, editing refused, restorable.
+	if _, err := s.SetMenuDeleted(ctx, added.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if menu, _ := s.ListMenu(ctx, true); len(menu) != 1 {
+		t.Errorf("customers must not see a removed dish: %+v", menu)
+	}
+	var soldOut *order.SoldOutError
+	if _, _, err := s.CreateOrder(ctx, newOrder(s, "U1", "menu-key-3", cart(added.ID, 1))); !errors.As(err, &soldOut) {
+		t.Errorf("ordering a removed dish: %v", err)
+	}
+	if _, err := s.UpdateMenuItem(ctx, added.ID, order.MenuInput{Name: "x", PriceSatang: 100}); !errors.Is(err, order.ErrNotFound) {
+		t.Errorf("editing a removed dish: %v", err)
+	}
+	if back, err := s.SetMenuDeleted(ctx, added.ID, false); err != nil || back.Deleted || back.PriceSatang != 8000 {
+		t.Errorf("restore: %+v, %v", back, err)
+	}
+
+	setSettings(t, s, true, 2)
+	var invalid *order.ValidationError
+	if _, err := s.CreateMenuItem(ctx, order.MenuInput{Name: "หมูหัน", PriceSatang: 100, PrepLoad: 3}); !errors.As(err, &invalid) {
+		t.Errorf("a dish no slot can fit must be refused: %v", err)
 	}
 }

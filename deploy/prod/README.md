@@ -9,6 +9,10 @@ Internet ──443──> Caddy (HTTPS) ──> app (Go + web) ──> Postgres
                        Prometheus ────┘ (:9090, internal)  └── backup (pg_dump daily ──> off-site bucket)
 ```
 
+> **Old version.** The current `web/` does not work with this Go server: customers could not order.
+> The shop runs from [`cloudflare/`](../../cloudflare/README.md). To use this one, start from commit `5d9b7fc`,
+> the last where both match; its `publish-image` workflow runs on pushes to `main`, today's only by hand.
+
 ## 1. One-time setup
 
 **a. Publish an image** (from your laptop, once; afterwards CI does it on every push to `main`)
@@ -64,6 +68,8 @@ become healthy it starts the previous image again by itself** and exits non-zero
 image.
 
 Go back by hand: `./deploy.sh --rollback` (to the image that ran before the last successful deploy).
+
+"Healthy" here means `/healthz` answers, and that only pings the database: it does not place an order. Migrations only go forward, so an image older than the schema can run but still fail. Migration `00005` keeps images back to Phase 0 able to insert orders; below that, check by hand that an order can be placed (open the app from LINE and order one dish) after any rollback.
 
 **Migrations only go forward.** The app applies new migrations when it starts, and rolling back the *image* does not
 undo them. So write migrations that the previous version can live with (add a column or table in one release; stop

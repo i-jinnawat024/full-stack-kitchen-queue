@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
-
 	"lineorder/internal/order"
 	"lineorder/internal/promptpay"
 	"lineorder/internal/store"
@@ -85,7 +83,8 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 		Items    []order.CartLine `json:"items"`
 		Note     string           `json:"note"`
 		PickupAt time.Time        `json:"pickup_at"`
-		Payment  string           `json:"payment_method"` // "" = pay at pickup
+		Payment  string           `json:"payment_method"`        // "" = pay at pickup
+		Expected *int64           `json:"expected_total_satang"` // the total on the confirm button
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -97,7 +96,7 @@ func (a *api) createOrder(w http.ResponseWriter, r *http.Request, userID string)
 	}
 	o, created, err := a.Orders.Create(r.Context(), order.CreateInput{
 		LineUserID: userID, IdempotencyKey: key, Note: body.Note, PickupAt: body.PickupAt,
-		Payment: method, PayWithin: a.PayWithin, Lines: body.Items,
+		Payment: method, PayWithin: a.PayWithin, Lines: body.Items, ExpectedTotal: body.Expected,
 	})
 	if err != nil {
 		a.writeDomainError(w, r, err)
@@ -121,35 +120,6 @@ func (a *api) myOrders(w http.ResponseWriter, r *http.Request, userID string) {
 		list[i] = a.withQR(list[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"orders": orEmpty(list)})
-}
-
-// getDraft returns a cart suggested from the customer's chat message, so the
-// ordering page can fill the cart. Not found covers missing, expired and
-// someone else's.
-func (a *api) getDraft(w http.ResponseWriter, r *http.Request, userID string) {
-	id := r.PathValue("id")
-	if _, err := uuid.Parse(id); err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "ไม่พบรายการ")
-		return
-	}
-	d, err := a.Store.GetDraft(r.Context(), id, userID)
-	if err != nil {
-		a.writeDomainError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, d)
-}
-
-// devChat lets a developer type what a customer would send in LINE and see the
-// reply, without a LINE account. Registered only when DevAuth is on.
-func (a *api) devChat(w http.ResponseWriter, r *http.Request, userID string) {
-	var body struct {
-		Text string `json:"text"`
-	}
-	if !decodeJSON(w, r, &body) {
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"reply": a.Chat.Reply(r.Context(), userID, body.Text)})
 }
 
 func (a *api) getOrder(w http.ResponseWriter, r *http.Request, userID string) {
@@ -212,19 +182,99 @@ func (a *api) shopUpdateOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, o)
 }
 
+func (a *api) shopMarkSeen(w http.ResponseWriter, r *http.Request) {
+	id, ok := orderID(w, r)
+	if !ok {
+		return
+	}
+	o, err := a.Orders.MarkSeen(r.Context(), id)
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
 func (a *api) shopMenu(w http.ResponseWriter, r *http.Request) {
 	items, err := a.Store.ListMenu(r.Context(), false)
 	if err != nil {
 		a.writeDomainError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(items)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": orEmpty(items), "is_owner": a.isOwner(r)})
 }
 
-func (a *api) shopUpdateMenu(w http.ResponseWriter, r *http.Request) {
+func menuID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "ไม่พบเมนู")
+		return 0, false
+	}
+	return id, true
+}
+
+// writeMenuItem answers with the changed dish, or with the error.
+func (a *api) writeMenuItem(w http.ResponseWriter, r *http.Request, status int, m order.MenuItem, err error) {
+	if err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	writeJSON(w, status, m)
+}
+
+func (a *api) ownerCreateMenu(w http.ResponseWriter, r *http.Request) {
+	var in order.MenuInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	m, err := a.Store.CreateMenuItem(r.Context(), in)
+	a.writeMenuItem(w, r, http.StatusCreated, m, err)
+}
+
+func (a *api) ownerUpdateMenu(w http.ResponseWriter, r *http.Request) {
+	id, ok := menuID(w, r)
+	if !ok {
+		return
+	}
+	var in order.MenuInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	m, err := a.Store.UpdateMenuItem(r.Context(), id, in)
+	a.writeMenuItem(w, r, http.StatusOK, m, err)
+}
+
+func (a *api) ownerDeleteMenu(w http.ResponseWriter, r *http.Request) {
+	if id, ok := menuID(w, r); ok {
+		m, err := a.Store.SetMenuDeleted(r.Context(), id, true)
+		a.writeMenuItem(w, r, http.StatusOK, m, err)
+	}
+}
+
+func (a *api) ownerRestoreMenu(w http.ResponseWriter, r *http.Request) {
+	if id, ok := menuID(w, r); ok {
+		m, err := a.Store.SetMenuDeleted(r.Context(), id, false)
+		a.writeMenuItem(w, r, http.StatusOK, m, err)
+	}
+}
+
+func (a *api) ownerReorderMenu(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if err := a.Store.ReorderMenu(r.Context(), body.IDs); err != nil {
+		a.writeDomainError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *api) shopUpdateMenu(w http.ResponseWriter, r *http.Request) {
+	id, ok := menuID(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -238,11 +288,7 @@ func (a *api) shopUpdateMenu(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m, err := a.Store.SetMenuAvailability(r.Context(), id, *body.IsAvailable)
-	if err != nil {
-		a.writeDomainError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, m)
+	a.writeMenuItem(w, r, http.StatusOK, m, err)
 }
 
 func (a *api) shopSettings(w http.ResponseWriter, r *http.Request) {

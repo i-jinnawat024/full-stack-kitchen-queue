@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	"lineorder/internal/line"
 	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
@@ -23,6 +21,7 @@ type Deps struct {
 	Verifier          line.IDTokenVerifier // nil in dev auth mode without LINE
 	DevAuth           bool
 	ShopPIN           string
+	OwnerPIN          string // unlocks changing the menu, on top of the shop session
 	SessionSecret     []byte
 	LineChannelSecret string
 	WebhookEvents     chan<- line.Event
@@ -30,29 +29,25 @@ type Deps struct {
 	Log               *slog.Logger
 	WebDir            string // built frontend to serve; empty in dev (Vite serves it)
 
-	Chat    ChatReplier  // nil: ordering by chat message is off
 	Metrics *obs.Metrics // nil: no metrics
 
 	PromptPayID string        // empty: PromptPay is off
 	PayWithin   time.Duration // deadline for a PromptPay transfer
 }
 
-// ChatReplier turns a customer's chat message into the text to send back.
-type ChatReplier interface {
-	Reply(ctx context.Context, userID, text string) string
-}
-
 type api struct {
 	Deps
-	loginLimiter *rate.Limiter
+	loginFails *failLimiter
+	ownerFails *failLimiter
 }
 
 func NewHandler(d Deps) http.Handler {
 	a := &api{
 		Deps: d,
-		// At most 1 PIN guess per second (bursts of 5) for the whole shop,
-		// which makes guessing a 4-6 digit PIN take days, not minutes.
-		loginLimiter: rate.NewLimiter(rate.Every(time.Second), 5),
+		// Wrong PIN guesses are limited per client address (see loginlimit.go).
+		// The owner PIN has its own budget, so wrong ones never lock the kitchen out.
+		loginFails: newFailLimiter(),
+		ownerFails: newFailLimiter(),
 	}
 
 	mux := http.NewServeMux()
@@ -61,11 +56,6 @@ func NewHandler(d Deps) http.Handler {
 	// Customer (LIFF)
 	mux.HandleFunc("GET /api/menu", a.listMenu)
 	mux.HandleFunc("GET /api/slots", a.listSlots)
-	mux.Handle("GET /api/drafts/{id}", a.customer(a.getDraft))
-	if a.DevAuth && a.Chat != nil {
-		// Try chat ordering without a LINE account. Never exposed outside dev auth.
-		mux.Handle("POST /api/dev/chat", a.customer(a.devChat))
-	}
 	mux.Handle("POST /api/orders", a.customer(a.createOrder))
 	mux.Handle("GET /api/orders/mine", a.customer(a.myOrders))
 	mux.Handle("GET /api/orders/{id}", a.customer(a.getOrder))
@@ -75,10 +65,18 @@ func NewHandler(d Deps) http.Handler {
 	mux.HandleFunc("POST /api/shop/login", a.shopLogin)
 	mux.Handle("GET /api/shop/orders", a.shop(a.shopOrders))
 	mux.Handle("PATCH /api/shop/orders/{id}", a.shop(a.shopUpdateOrder))
+	mux.Handle("POST /api/shop/orders/{id}/seen", a.shop(a.shopMarkSeen))
 	mux.Handle("GET /api/shop/settings", a.shop(a.shopSettings))
 	mux.Handle("PATCH /api/shop/settings", a.shop(a.shopUpdateSettings))
 	mux.Handle("GET /api/shop/menu", a.shop(a.shopMenu))
 	mux.Handle("PATCH /api/shop/menu/{id}", a.shop(a.shopUpdateMenu))
+	mux.Handle("POST /api/shop/owner", a.shop(a.ownerLogin))
+	mux.Handle("DELETE /api/shop/owner", a.shop(a.ownerLogout))
+	mux.Handle("POST /api/shop/menu", a.owner(a.ownerCreateMenu))
+	mux.Handle("PUT /api/shop/menu/{id}", a.owner(a.ownerUpdateMenu))
+	mux.Handle("DELETE /api/shop/menu/{id}", a.owner(a.ownerDeleteMenu))
+	mux.Handle("POST /api/shop/menu/{id}/restore", a.owner(a.ownerRestoreMenu))
+	mux.Handle("PUT /api/shop/menu-order", a.owner(a.ownerReorderMenu))
 	mux.Handle("GET /api/shop/stream", a.shop(a.shopStream))
 
 	// LINE platform

@@ -53,7 +53,8 @@ func (s *Store) CreateOrder(ctx context.Context, in order.CreateInput) (order.Or
 }
 
 // reserveStockSQL adds qty to today's sold count only if it stays within the
-// limit. It is one atomic statement, so 50 customers racing for the last 10
+// limit (NULL = no limit, just count, so a limit the owner sets at noon already
+// knows the morning's sales). It is one atomic statement, so 50 customers racing for the last 10
 // plates can never oversell: the row lock makes them take turns, and the
 // WHERE clause refuses anyone who would go over.
 const reserveStockSQL = `
@@ -61,7 +62,7 @@ INSERT INTO menu_daily_sales (menu_item_id, sale_date, sold)
 VALUES ($1, $2::date, $3)
 ON CONFLICT (menu_item_id, sale_date)
 DO UPDATE SET sold = menu_daily_sales.sold + EXCLUDED.sold
-WHERE menu_daily_sales.sold + EXCLUDED.sold <= $4
+WHERE $4::int IS NULL OR menu_daily_sales.sold + EXCLUDED.sold <= $4::int
 RETURNING sold`
 
 // reserveSlotSQL is the same idea as reserveStockSQL, one row per 15-minute
@@ -123,7 +124,7 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 		ids = append(ids, l.MenuItemID)
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id, name, price_satang, is_available, prep_load, daily_limit, options
+		SELECT id, name, price_satang, is_available AND deleted_at IS NULL, prep_load, daily_limit, options
 		FROM menu_items WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return "", err
@@ -166,19 +167,20 @@ func (s *Store) insertOrder(ctx context.Context, tx pgx.Tx, in order.CreateInput
 		load += m.PrepLoad * l.Qty
 	}
 
+	if in.ExpectedTotal != nil && *in.ExpectedTotal != total {
+		return "", &order.PriceChangedError{}
+	}
+
 	// Reserve stock in ascending id order. Every transaction locks rows in the
 	// same order, so two orders for the same dishes can never deadlock.
 	for _, id := range slices.Sorted(maps.Keys(qtyByItem)) {
 		m := menu[id]
-		if m.DailyLimit == nil {
-			continue
-		}
 		qty := qtyByItem[id]
-		if qty > *m.DailyLimit {
+		if m.DailyLimit != nil && qty > *m.DailyLimit {
 			return "", &order.SoldOutError{ItemName: m.Name}
 		}
 		var sold int
-		err := tx.QueryRow(ctx, reserveStockSQL, id, saleDate, qty, *m.DailyLimit).Scan(&sold)
+		err := tx.QueryRow(ctx, reserveStockSQL, id, saleDate, qty, m.DailyLimit).Scan(&sold)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", &order.SoldOutError{ItemName: m.Name}
 		}
@@ -285,10 +287,12 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 
 		// Leaving PENDING_PAYMENT for CONFIRMED means the shop saw the money.
 		// Whatever the new status, the payment deadline no longer applies.
+		// A shop that acts on an order has clearly seen it.
 		if _, err := tx.Exec(ctx, `
 			UPDATE orders SET status = $2, updated_at = now(), pay_by = NULL,
-			       paid_at = CASE WHEN status = 'PENDING_PAYMENT' AND $2 = 'CONFIRMED' THEN now() ELSE paid_at END
-			WHERE id = $1::uuid`, id, string(to)); err != nil {
+			       paid_at = CASE WHEN status = 'PENDING_PAYMENT' AND $2 = 'CONFIRMED' THEN now() ELSE paid_at END,
+			       seen_at = CASE WHEN $3 THEN COALESCE(seen_at, now()) ELSE seen_at END
+			WHERE id = $1::uuid`, id, string(to), actor.Kind == order.ActorShop); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -341,7 +345,17 @@ func (s *Store) Transition(ctx context.Context, id string, to order.Status, acto
 	return s.GetOrder(ctx, id)
 }
 
-const orderColumns = `o.id::text, o.order_no, o.line_user_id, o.status, o.total_satang, o.note, o.pickup_at, o.payment_method, o.pay_by, o.paid_at, o.created_at, o.updated_at`
+// MarkSeen records that the shop acknowledged an order. Repeating it keeps the
+// first time, so two tablets tapping at once is harmless.
+func (s *Store) MarkSeen(ctx context.Context, id string) (order.Order, error) {
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE orders SET seen_at = now() WHERE id = $1::uuid AND seen_at IS NULL`, id); err != nil {
+		return order.Order{}, err
+	}
+	return s.GetOrder(ctx, id)
+}
+
+const orderColumns = `o.id::text, o.order_no, o.line_user_id, o.status, o.total_satang, o.note, o.pickup_at, o.payment_method, o.pay_by, o.paid_at, o.seen_at, o.created_at, o.updated_at`
 
 func (s *Store) GetOrder(ctx context.Context, id string) (order.Order, error) {
 	return s.oneOrder(ctx, `WHERE o.id = $1::uuid`, id)
@@ -401,7 +415,7 @@ func (s *Store) queryOrders(ctx context.Context, q querier, where string, args .
 		var o order.Order
 		var status, payment string
 		err := row.Scan(&o.ID, &o.OrderNo, &o.LineUserID, &status, &o.TotalSatang, &o.Note, &o.PickupAt,
-			&payment, &o.PayBy, &o.PaidAt, &o.CreatedAt, &o.UpdatedAt)
+			&payment, &o.PayBy, &o.PaidAt, &o.SeenAt, &o.CreatedAt, &o.UpdatedAt)
 		o.Status = order.Status(status)
 		o.Payment = order.PaymentMethod(payment)
 		o.Items = []order.Item{}

@@ -28,9 +28,11 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
 [ -f .env ] || die "deploy/prod/.env is missing. Copy env.example to .env and fill it in."
-for v in DOMAIN POSTGRES_PASSWORD LIFF_ID LINE_LOGIN_CHANNEL_ID LINE_CHANNEL_SECRET LINE_CHANNEL_ACCESS_TOKEN SHOP_PIN SESSION_SECRET; do
+for v in DOMAIN POSTGRES_PASSWORD LIFF_ID LINE_LOGIN_CHANNEL_ID LINE_CHANNEL_SECRET LINE_CHANNEL_ACCESS_TOKEN SHOP_PIN OWNER_PIN SESSION_SECRET; do
   grep -Eq "^${v}=.+" .env || die "$v is empty in deploy/prod/.env"
 done
+
+[ "$(sed -n 's/^SHOP_PIN=//p' .env | head -1 | tr -d '[:space:]"'"'"'' | wc -c)" -ge 8 ] || die "SHOP_PIN in deploy/prod/.env must be at least 8 characters (it confirms payments): the server would refuse to start"
 
 current_image() { # what the running app container was started from
   local id; id=$("${DC[@]}" ps -q app 2>/dev/null | head -1)
