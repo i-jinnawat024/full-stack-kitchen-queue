@@ -5,7 +5,7 @@ export
 COMPOSE ?= docker-compose
 NODE    := . ~/.nvm/nvm.sh >/dev/null && nvm use >/dev/null &&
 
-.PHONY: help setup db-up db-down db-reset migrate seed backend web test test-integration eval loadtest build run-prod psql
+.PHONY: help setup db-up db-down db-reset migrate seed backend web test test-integration loadtest build run-prod psql
 
 help:
 	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'
@@ -47,9 +47,6 @@ test: ## Unit tests with the race detector
 
 test-integration: ## Unit + Postgres integration tests (concurrency, idempotency)
 	cd backend && TEST_DATABASE_URL="$(TEST_DATABASE_URL)" go test -race -count=1 ./...
-
-eval: ## Score the chat-order model on backend/internal/nlorder/testdata/eval.jsonl (calls the API, costs money)
-	cd backend && EVAL=1 go test -run 'TestEval$$' -v -count=1 -timeout 10m ./internal/nlorder
 
 loadtest: ## Simulate a lunch rush with k6 on a throwaway DB + server (CUSTOMERS=200 DURATION=5m)
 	./loadtest/run.sh

@@ -12,7 +12,6 @@
 //	kitchen_stream_*                how many kitchen screens, and did one miss events?
 //	notifications_*                 are "your food is ready" messages stuck?
 //	orders_last_24h                 how many orders are in each state (stuck PENDING_PAYMENT?)
-//	chat_order_*                    how chat ordering ends, and what it costs in tokens
 //
 // All methods are safe on a nil *Metrics, so tests and code paths without
 // metrics need no checks.
@@ -38,8 +37,6 @@ type Metrics struct {
 	httpDuration *prometheus.HistogramVec
 	httpErrors   *prometheus.CounterVec
 	ordersMade   *prometheus.CounterVec
-	chatOutcome  *prometheus.CounterVec
-	chatTokens   *prometheus.CounterVec
 }
 
 // New builds the registry with Go runtime and process metrics included.
@@ -60,19 +57,11 @@ func New() *Metrics {
 			Name: "orders_created_total",
 			Help: "Orders created (not idempotent replays), by payment method.",
 		}, []string{"payment"}),
-		chatOutcome: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_order_messages_total",
-			Help: "Chat messages handled by chat ordering, by outcome (draft, no_order, model_error, rate_limited, too_long, error).",
-		}, []string{"outcome"}),
-		chatTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "chat_order_tokens_total",
-			Help: "Model tokens spent on chat ordering, by direction (input/output): multiply by the model's price for the bill.",
-		}, []string{"direction"}),
 	}
 	m.reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.httpDuration, m.httpErrors, m.ordersMade, m.chatOutcome, m.chatTokens,
+		m.httpDuration, m.httpErrors, m.ordersMade,
 	)
 	return m
 }
@@ -114,19 +103,6 @@ func (m *Metrics) HTTPError(route, code string) {
 func (m *Metrics) OrderCreated(payment string) {
 	if m != nil {
 		m.ordersMade.WithLabelValues(payment).Inc()
-	}
-}
-
-func (m *Metrics) ChatOutcome(outcome string) {
-	if m != nil {
-		m.chatOutcome.WithLabelValues(outcome).Inc()
-	}
-}
-
-func (m *Metrics) ChatTokens(in, out int64) {
-	if m != nil {
-		m.chatTokens.WithLabelValues("input").Add(float64(in))
-		m.chatTokens.WithLabelValues("output").Add(float64(out))
 	}
 }
 

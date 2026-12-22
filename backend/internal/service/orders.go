@@ -40,6 +40,16 @@ func (s *Orders) Transition(ctx context.Context, id string, to order.Status, act
 	return o, nil
 }
 
+// MarkSeen acknowledges an order and tells every kitchen screen, so all of
+// them stop ringing when one person has taken it.
+func (s *Orders) MarkSeen(ctx context.Context, id string) (order.Order, error) {
+	o, err := s.store.MarkSeen(ctx, id)
+	if err == nil {
+		s.hub.Publish(event("order.updated", o))
+	}
+	return o, err
+}
+
 // UpdateSettings changes the shop's ordering rules and tells every open
 // kitchen screen, so two tablets never disagree about the pause switch.
 func (s *Orders) UpdateSettings(ctx context.Context, p store.SettingsPatch) (order.Settings, error) {

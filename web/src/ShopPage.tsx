@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, baht, clock, minuteToClock, timeOf, type MenuItem, type Order, type ShopSettings, type ShopSlot, type Status } from './api'
+import { api, ApiError, baht, clock, dayPrefix, minuteToClock, timeOf, type Order, type ShopSettings, type ShopSlot, type Status } from './api'
+import MenuAdmin from './MenuAdmin'
 
 type Tab = 'orders' | 'slots' | 'menu'
 
 const COLUMNS: { title: string; statuses: Status[] }[] = [
-  { title: 'ใหม่', statuses: ['CONFIRMED'] },
+  { title: 'รอทำ', statuses: ['CONFIRMED'] },
   { title: 'กำลังทำ', statuses: ['PREPARING'] },
-  { title: 'พร้อมรับ', statuses: ['READY'] },
+  { title: 'รอลูกค้ารับ', statuses: ['READY'] },
 ]
 
 const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
@@ -15,40 +16,107 @@ const NEXT: Partial<Record<Status, { to: Status; label: string }>> = {
   READY: { to: 'PICKED_UP', label: 'ลูกค้ารับแล้ว' },
 }
 
+const RING_EVERY_MS = 4_000
+const POLL_MS = 15_000
+// No successful refresh for this long: the board may be missing orders.
+const STALE_MS = 45_000
+
+const isUnseen = (o: Order) => !o.seen_at && (o.status === 'CONFIRMED' || o.status === 'PENDING_PAYMENT')
+
+// Browsers keep sound off until someone touches the page, and that includes
+// every reload of a screen that is still logged in.
 let audio: AudioContext | null = null
+const getAudio = () => (audio ??= new AudioContext())
+
 function beep() {
-  // Browsers allow sound only after a user gesture; logging in counts.
-  audio ??= new AudioContext()
-  const osc = audio.createOscillator()
-  const gain = audio.createGain()
-  osc.frequency.value = 880
-  gain.gain.value = 0.15
-  osc.connect(gain).connect(audio.destination)
-  osc.start()
-  osc.stop(audio.currentTime + 0.3)
+  const ctx = getAudio()
+  if (ctx.state !== 'running') return // a queued beep would all play at once later
+  for (const at of [0, 0.25, 0.5]) {
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.frequency.value = 880
+    gain.gain.value = 0.3
+    osc.connect(gain).connect(ctx.destination)
+    osc.start(ctx.currentTime + at)
+    osc.stop(ctx.currentTime + at + 0.15)
+  }
+}
+
+/** Whether sound can play right now. Any tap on the page turns it on. */
+function useSoundOn() {
+  const [on, setOn] = useState(() => getAudio().state === 'running')
+  useEffect(() => {
+    const ctx = getAudio()
+    const sync = () => setOn(ctx.state === 'running')
+    const unlock = () => {
+      if (ctx.state !== 'running') ctx.resume().then(sync, () => {})
+    }
+    ctx.addEventListener('statechange', sync)
+    document.addEventListener('click', unlock)
+    return () => {
+      ctx.removeEventListener('statechange', sync)
+      document.removeEventListener('click', unlock)
+    }
+  }, [])
+  return on
+}
+
+/** Keep the tablet from sleeping while the board is open (needs HTTPS). */
+function useWakeLock(active: boolean) {
+  useEffect(() => {
+    if (!active || !('wakeLock' in navigator)) return
+    let lock: WakeLockSentinel | null = null
+    let stopped = false
+    const acquire = () => {
+      // The browser drops the lock whenever the page is hidden.
+      if (document.visibilityState !== 'visible') return
+      navigator.wakeLock.request('screen').then(
+        (l) => {
+          if (stopped) l.release()
+          else lock = l
+        },
+        () => {}, // refused, e.g. low battery
+      )
+    }
+    acquire()
+    document.addEventListener('visibilitychange', acquire)
+    return () => {
+      stopped = true
+      document.removeEventListener('visibilitychange', acquire)
+      lock?.release()
+    }
+  }, [active])
 }
 
 export default function ShopPage() {
   const [authed, setAuthed] = useState<boolean | null>(null)
   const [tab, setTab] = useState<Tab>('orders')
+  const [col, setCol] = useState(0) // phones show one column at a time
   const [orders, setOrders] = useState<Order[]>([])
-  const [menu, setMenu] = useState<MenuItem[]>([])
   const [settings, setSettings] = useState<ShopSettings | null>(null)
   const [slots, setSlots] = useState<ShopSlot[]>([])
   const [live, setLive] = useState(false)
   const [error, setError] = useState('')
   const [now, setNow] = useState(() => Date.now())
+  const [lastSync, setLastSync] = useState(() => Date.now())
   const busy = useRef(new Set<string>())
+  const loadSeq = useRef(0)
+  const soundOn = useSoundOn()
+  useWakeLock(authed === true)
 
   const loadOrders = useCallback(async () => {
+    const seq = ++loadSeq.current
     try {
       const { orders } = await api.shopOrders()
+      if (seq !== loadSeq.current) return // a newer load is on its way; do not overwrite it with this older list
       setOrders(orders)
       setNow(Date.now()) // keep "minutes waiting" in step with the fresh list
+      setLastSync(Date.now())
       setAuthed(true)
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) setAuthed(false)
-      else setError(e instanceof Error ? e.message : String(e))
+      // Anything else (offline, server restarting) shows as the stale banner,
+      // which also clears itself once a refresh works again.
     }
   }, [])
 
@@ -64,11 +132,6 @@ export default function ShopPage() {
     }
   }, [])
 
-  const loadMenu = useCallback(async () => {
-    const { items } = await api.shopMenu()
-    setMenu(items)
-  }, [])
-
   useEffect(() => {
     loadOrders()
   }, [loadOrders])
@@ -78,35 +141,63 @@ export default function ShopPage() {
   // makes a dropped event or a reconnect harmless: nothing can be missed.
   useEffect(() => {
     if (!authed) return
-    const es = new EventSource('/api/shop/stream')
-    es.onopen = () => {
-      setLive(true)
-      loadOrders() // catch up on anything that happened while disconnected
-      loadSettings()
+    let es: EventSource
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const connect = () => {
+      es = new EventSource('/api/shop/stream')
+      es.onopen = () => {
+        setLive(true)
+        loadOrders() // catch up on anything that happened while disconnected
+        loadSettings()
+      }
+      es.onerror = () => {
+        setLive(false)
+        // EventSource reconnects by itself after a dropped connection, but
+        // gives up for good on an HTTP error (a 502 while the app restarts).
+        if (es.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000)
+      }
+      es.addEventListener('order', () => {
+        loadOrders()
+        loadSettings()
+      })
     }
-    es.onerror = () => setLive(false) // EventSource reconnects by itself
-    es.addEventListener('order', (msg) => {
-      const ev = JSON.parse((msg as MessageEvent).data) as { type: string }
-      if (ev.type === 'order.created') beep()
-      loadOrders()
-      loadSettings()
-    })
+    connect()
     // Safety net in case the stream silently dies behind some proxy.
     const poll = setInterval(() => {
       loadOrders()
       loadSettings()
-    }, 30_000)
-    const clock = setInterval(() => setNow(Date.now()), 30_000)
+    }, POLL_MS)
+    const clock = setInterval(() => setNow(Date.now()), 5_000)
     return () => {
       es.close()
+      clearTimeout(retry)
       clearInterval(poll)
       clearInterval(clock)
     }
   }, [authed, loadOrders, loadSettings])
 
+  // Ring until someone acknowledges. It follows the list, not the event, so an
+  // order that arrived while the screen was offline or reloading rings too.
+  const unseenOrders = orders.filter(isUnseen)
+  const unseen = unseenOrders.length
+  const stale = authed === true && now - lastSync > STALE_MS
+  const ringing = authed === true && (unseen > 0 || stale)
   useEffect(() => {
-    if (authed && tab === 'menu') loadMenu().catch((e) => setError(String(e)))
-  }, [authed, tab, loadMenu])
+    if (!ringing) return
+    beep()
+    const t = setInterval(beep, RING_EVERY_MS)
+    return () => clearInterval(t)
+  }, [ringing, soundOn])
+
+  async function markSeen(o: Order) {
+    try {
+      const updated = await api.shopMarkSeen(o.id)
+      setOrders((list) => list.map((x) => (x.id === o.id ? updated : x)))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+    loadOrders()
+  }
 
   async function move(o: Order, to: Status) {
     if (busy.current.has(o.id)) return // ignore double taps on a busy card
@@ -133,14 +224,15 @@ export default function ShopPage() {
     }
   }
 
-  async function toggleAvailable(m: MenuItem) {
-    try {
-      const updated = await api.shopSetAvailable(m.id, !m.is_available)
-      setMenu((list) => list.map((x) => (x.id === m.id ? updated : x)))
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    }
+  const seen = orders.filter((o) => !isUnseen(o))
+  const unpaidOrders = seen.filter((o) => o.status === 'PENDING_PAYMENT')
+  const columns = COLUMNS.map((c) => ({ title: c.title, list: seen.filter((o) => c.statuses.includes(o.status)) }))
+  // Portions still to finish, per dish, so the cook can fire several at once.
+  const portions = new Map<string, number>()
+  for (const o of [...columns[0].list, ...columns[1].list]) {
+    for (const it of o.items) portions.set(it.name, (portions.get(it.name) ?? 0) + it.qty)
   }
+  const toCook = [...portions].sort((a, b) => b[1] - a[1])
 
   if (authed === null) return <div className="center muted">กำลังโหลด…</div>
   if (!authed) return <PinLogin onDone={() => loadOrders()} />
@@ -148,10 +240,10 @@ export default function ShopPage() {
   return (
     <div className="shop">
       <header className="topbar">
-        <h1>จอครัว</h1>
+        <h1>{clock(new Date(now).toISOString())}</h1>
         <nav className="tabs">
           <button className={tab === 'orders' ? 'on' : ''} onClick={() => setTab('orders')}>
-            ออเดอร์ ({orders.length})
+            ออเดอร์
           </button>
           <button className={tab === 'slots' ? 'on' : ''} onClick={() => setTab('slots')}>
             ช่วงเวลา
@@ -165,10 +257,10 @@ export default function ShopPage() {
             className={settings.accepting_orders ? 'secondary' : 'primary'}
             onClick={() => changeSettings({ accepting_orders: !settings.accepting_orders })}
           >
-            {settings.accepting_orders ? '⏸ หยุดรับออเดอร์' : '▶ เปิดรับออเดอร์'}
+            {settings.accepting_orders ? 'หยุดรับออเดอร์' : 'เปิดรับออเดอร์'}
           </button>
         )}
-        <span className={`badge ${live ? 'ok' : 'warn'}`}>{live ? '● ออนไลน์' : '○ กำลังเชื่อมต่อ…'}</span>
+        <span className={`badge ${live ? 'ok' : 'warn'}`}>{live ? 'ออนไลน์' : 'กำลังเชื่อมต่อ…'}</span>
       </header>
 
       {error && (
@@ -177,121 +269,199 @@ export default function ShopPage() {
         </div>
       )}
 
+      {!soundOn && (
+        <button className="sound-off">เสียงเตือนปิดอยู่ แตะที่นี่เพื่อเปิดเสียง</button>
+      )}
+
+      {stale && (
+        <div className="alert">
+          จอนี้ไม่ได้อัปเดตตั้งแต่ {timeOf(new Date(lastSync).toISOString())} อาจมีออเดอร์ใหม่ที่ยังไม่ขึ้น ตรวจอินเทอร์เน็ตของเครื่องนี้
+        </div>
+      )}
+
+      {unseen > 0 && tab !== 'orders' && (
+        <button className="sound-off" onClick={() => setTab('orders')}>
+          มีออเดอร์ใหม่ {unseen} รายการ แตะเพื่อดู
+        </button>
+      )}
+
       {settings && !settings.accepting_orders && (
         <div className="paused">หยุดรับออเดอร์อยู่ ลูกค้าสั่งเพิ่มไม่ได้ (ออเดอร์ที่รับไว้แล้วยังอยู่ครบ)</div>
       )}
 
       {tab === 'orders' ? (
         <>
-          {/* Orders paid by PromptPay wait here until the shop sees the money.
-              They cannot be started, so they never mix with the cooking board. */}
-          {orders.some((o) => o.status === 'PENDING_PAYMENT') && (
-            <section className="pending-strip">
-              <h2>
-                รอรับเงิน <span className="muted">{orders.filter((o) => o.status === 'PENDING_PAYMENT').length}</span>
-              </h2>
-              <div className="pending-grid">
-                {orders
-                  .filter((o) => o.status === 'PENDING_PAYMENT')
-                  .map((o) => (
-                    <TicketCard key={o.id} order={o} now={now} onMove={move} />
-                  ))}
+          {/* Nobody has acknowledged these yet. They sit above everything and ring. */}
+          {unseenOrders.length > 0 && (
+            <section className="incoming" aria-live="assertive">
+              <h2>ออเดอร์ใหม่ {unseenOrders.length} รายการ</h2>
+              <div className="ticket-grid">
+                {unseenOrders.map((o) => (
+                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
+                ))}
               </div>
             </section>
           )}
+          {/* PromptPay orders wait here until the shop sees the money. They
+              cannot be started, so they never mix with the cooking board. */}
+          {unpaidOrders.length > 0 && (
+            <section className="pending-strip">
+              <h2>
+                รอเงินเข้า <span className="count">{unpaidOrders.length}</span>
+              </h2>
+              <div className="ticket-grid">
+                {unpaidOrders.map((o) => (
+                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
+                ))}
+              </div>
+            </section>
+          )}
+          {toCook.length > 0 && (
+            <section className="to-cook" aria-label="ยอดรวมที่ต้องทำ">
+              <h2>ต้องทำรวม</h2>
+              <ul>
+                {toCook.map(([name, qty]) => (
+                  <li key={name}>
+                    <strong>{qty}</strong> {name}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          <div className="board-tabs">
+            {columns.map((c, i) => (
+              <button key={c.title} className={col === i ? 'on' : ''} aria-pressed={col === i} onClick={() => setCol(i)}>
+                {c.title} <span className="count">{c.list.length}</span>
+              </button>
+            ))}
+          </div>
           <div className="board">
-            {COLUMNS.map((col) => {
-              const list = orders.filter((o) => col.statuses.includes(o.status))
-              return (
-                <section key={col.title} className="column">
-                  <h2>
-                    {col.title} <span className="muted">{list.length}</span>
-                  </h2>
-                  {list.map((o) => (
-                    <TicketCard key={o.id} order={o} now={now} onMove={move} />
-                  ))}
-                </section>
-              )
-            })}
+            {columns.map((c, i) => (
+              <section key={c.title} className={`column ${col === i ? 'current' : ''}`}>
+                <h2>
+                  {c.title} <span className="count">{c.list.length}</span>
+                </h2>
+                {c.list.map((o) => (
+                  <TicketCard key={o.id} order={o} now={now} onMove={move} onSeen={markSeen} />
+                ))}
+                {c.list.length === 0 && <p className="muted empty">ไม่มีออเดอร์</p>}
+              </section>
+            ))}
           </div>
         </>
       ) : tab === 'slots' ? (
         settings && <SlotsPanel settings={settings} slots={slots} now={now} onCapacity={(n) => changeSettings({ slot_capacity: n })} />
       ) : (
-        <div className="menu-admin">
-          {menu.map((m) => (
-            <div key={m.id} className={`menu-row ${m.is_available ? '' : 'off'}`}>
-              <div>
-                <div>{m.name}</div>
-                <div className="muted small">
-                  {baht(m.price_satang)} · ขายแล้ววันนี้ {m.sold_today}
-                  {m.daily_limit !== null && ` / ${m.daily_limit}`}
-                </div>
-              </div>
-              <button className={m.is_available ? 'secondary' : 'primary'} onClick={() => toggleAvailable(m)}>
-                {m.is_available ? 'ปิดขาย (หมด)' : 'เปิดขาย'}
-              </button>
-            </div>
-          ))}
-        </div>
+        <MenuAdmin />
       )}
     </div>
   )
 }
 
-function TicketCard({ order: o, now, onMove }: { order: Order; now: number; onMove: (o: Order, to: Status) => void }) {
+function TicketCard({
+  order: o,
+  now,
+  onMove,
+  onSeen,
+}: {
+  order: Order
+  now: number
+  onMove: (o: Order, to: Status) => void
+  onSeen: (o: Order) => void
+}) {
+  const unseen = isUnseen(o)
   // Minutes until the customer arrives (negative = overdue).
   const until = Math.round((new Date(o.pickup_at).getTime() - now) / 60_000)
   const late = until < 0 && o.status !== 'READY'
   const next = NEXT[o.status]
   const unpaid = o.status === 'PENDING_PAYMENT'
   const payLeft = o.pay_by ? Math.ceil((new Date(o.pay_by).getTime() - now) / 60_000) : 0
+  // Already acknowledged, only waiting for the money: one short row, so the
+  // cooking board below stays on screen.
+  if (unpaid && !unseen) {
+    return (
+      <article className="unpaid-row">
+        <details>
+          <summary>
+            <strong>#{o.order_no}</strong> รับ {clock(o.pickup_at)}
+            <br />
+            <span className={payLeft <= 2 ? 'danger-text' : 'muted'}>{payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาโอนแล้ว'}</span>
+          </summary>
+          <p>{o.items.map((it) => `${it.qty} ${it.name}${it.options.length ? ` (${it.options.join(', ')})` : ''}`).join(' · ')}</p>
+          {o.note && <p>บอกร้าน: {o.note}</p>}
+          <button className="link danger" onClick={() => onMove(o, 'CANCELLED')}>
+            ยกเลิกออเดอร์
+          </button>
+        </details>
+        <button className="primary" onClick={() => onMove(o, 'CONFIRMED')}>
+          เงินเข้าแล้ว {baht(o.total_satang)}
+        </button>
+      </article>
+    )
+  }
+
+  const waited = Math.floor((now - new Date(o.created_at).getTime()) / 60_000)
   return (
-    <article className={`ticket status-${o.status} ${late ? 'late' : ''} ${unpaid ? 'unpaid' : ''}`}>
-      <div className="order-head">
-        <span className="order-no">#{o.order_no}</span>
-        <span className="pickup-badge">รับ {clock(o.pickup_at)}</span>
-      </div>
-      <div className={`small ${late ? 'danger-text' : 'muted'}`}>
-        {until >= 0 ? `อีก ${until} นาที` : `เลยเวลา ${-until} นาที`} · สั่งเมื่อ {timeOf(o.created_at)}
-      </div>
-      <ul className="ticket-items">
+    <article className={`ticket status-${o.status} ${late ? 'late' : ''} ${unseen ? 'unseen' : ''}`}>
+      <header className="ticket-head">
+        <div>
+          <span className="ticket-time">{clock(o.pickup_at)}</span>
+          <span className={`ticket-left ${late ? 'danger-text' : 'muted'}`}>{untilText(o.pickup_at, until)}</span>
+        </div>
+        <span className="ticket-no">#{o.order_no}</span>
+      </header>
+      <ul className="order-items">
         {o.items.map((it, i) => (
           <li key={i}>
-            <strong>{it.qty}×</strong> {it.name}
-            {it.options.length > 0 && <div className="opts">{it.options.join(' · ')}</div>}
+            <span className="qty">{it.qty}</span>
+            <span>
+              {it.name}
+              {it.options.length > 0 && <span className="opts">{it.options.join(' · ')}</span>}
+            </span>
           </li>
         ))}
       </ul>
-      {o.note && <div className="ticket-note">📝 {o.note}</div>}
+      {o.note && <div className="ticket-note">{o.note}</div>}
       {unpaid && (
         <div className="pay-line">
-          <span>โอนพร้อมเพย์ {baht(o.total_satang)}</span>
-          <span className={payLeft <= 2 ? 'danger-text' : ''}>
-            {payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาแล้ว'}
-          </span>
+          <span>โอนพร้อมเพย์</span>
+          <span className={payLeft <= 2 ? 'danger-text' : ''}>{payLeft > 0 ? `เหลือ ${payLeft} นาที` : 'หมดเวลาแล้ว'}</span>
         </div>
       )}
-      <div className="order-foot">
-        <span>{baht(o.total_satang)}</span>
+      {unseen ? (
+        <button className="primary big" onClick={() => onSeen(o)}>
+          รับทราบ{waited > 0 && ` · รอมา ${waited} นาที`}
+        </button>
+      ) : (
+        <>
+          {next && (
+            <button className="primary big" onClick={() => onMove(o, next.to)}>
+              {next.label}
+            </button>
+          )}
+        </>
+      )}
+      <footer className="order-foot">
+        <span className="small muted">
+          {baht(o.total_satang)} · {o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : unpaid ? 'ยังไม่จ่าย' : 'จ่ายแล้ว'}
+        </span>
         {o.status !== 'READY' && (
           <button className="link danger" onClick={() => onMove(o, 'CANCELLED')}>
             ยกเลิก
           </button>
         )}
-      </div>
-      {next && (
-        <button className="primary big" onClick={() => onMove(o, next.to)}>
-          {next.label}
-        </button>
-      )}
-      {unpaid && (
-        <button className="primary big" onClick={() => onMove(o, 'CONFIRMED')}>
-          ได้รับเงินแล้ว
-        </button>
-      )}
+      </footer>
     </article>
   )
+}
+
+/** "อีก 12 นาที", "เลย 1 ชม. 5 นาที", or the date for an order left from another day. */
+function untilText(pickupAt: string, minutes: number) {
+  const day = dayPrefix(pickupAt)
+  if (day) return minutes < 0 ? `ค้างจาก ${day}` : day
+  const m = Math.abs(minutes)
+  const span = m < 60 ? `${m} นาที` : `${Math.floor(m / 60)} ชม.${m % 60 ? ` ${m % 60} นาที` : ''}`
+  return minutes < 0 ? `เลย ${span}` : `อีก ${span}`
 }
 
 function PinLogin({ onDone }: { onDone: () => void }) {
@@ -302,7 +472,6 @@ function PinLogin({ onDone }: { onDone: () => void }) {
     setError('')
     try {
       await api.shopLogin(pin)
-      beep() // also unlocks audio for new-order alerts
       onDone()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))

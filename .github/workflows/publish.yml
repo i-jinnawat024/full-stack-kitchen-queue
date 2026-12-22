@@ -1,7 +1,6 @@
 name: publish-image
 
-# Builds the production image on a runner with enough memory (compiling the
-# Anthropic SDK needs more than 2 GB) and publishes it to GitHub Container
+# Builds the production image on a CI runner and publishes it to GitHub Container
 # Registry, so the server only ever pulls: it never compiles anything.
 #
 # Runs when main changes (a release) or when you tag one (git tag v1.2.0 && git push --tags).

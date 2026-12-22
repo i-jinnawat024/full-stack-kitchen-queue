@@ -28,7 +28,7 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
 [ -f .env ] || die "deploy/prod/.env is missing. Copy env.example to .env and fill it in."
-for v in DOMAIN POSTGRES_PASSWORD LIFF_ID LINE_LOGIN_CHANNEL_ID LINE_CHANNEL_SECRET LINE_CHANNEL_ACCESS_TOKEN SHOP_PIN SESSION_SECRET; do
+for v in DOMAIN POSTGRES_PASSWORD LIFF_ID LINE_LOGIN_CHANNEL_ID LINE_CHANNEL_SECRET LINE_CHANNEL_ACCESS_TOKEN SHOP_PIN OWNER_PIN SESSION_SECRET; do
   grep -Eq "^${v}=.+" .env || die "$v is empty in deploy/prod/.env"
 done
 

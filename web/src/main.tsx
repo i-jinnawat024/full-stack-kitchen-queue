@@ -1,5 +1,6 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import '@fontsource-variable/anuphan'
 import './styles.css'
 import CustomerPage from './CustomerPage'
 import ShopPage from './ShopPage'

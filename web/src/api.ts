@@ -17,6 +17,16 @@ export interface MenuItem {
   sold_today: number
   remaining: number | null
   options: string[]
+  deleted?: boolean // removed by the owner; only the shop's list has these
+}
+
+/** What the owner fills in for a dish. */
+export interface MenuInput {
+  name: string
+  price_satang: number
+  options: string[]
+  daily_limit: number | null
+  prep_load: number
 }
 
 export interface OrderItem {
@@ -39,6 +49,7 @@ export interface Order {
   payment_method: PaymentMethod
   pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
   paid_at?: string
+  seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   items: OrderItem[]
   created_at: string
@@ -68,15 +79,6 @@ export interface CartLine {
   menu_item_id: number
   qty: number
   options: string[]
-}
-
-/** A cart suggested from the customer's chat message. Nothing is reserved. */
-export interface Draft {
-  id: string
-  lines: CartLine[]
-  note: string
-  pickup_hint: string // "HH:MM" or ""
-  expires_at: string
 }
 
 export class ApiError extends Error {
@@ -145,17 +147,15 @@ export const api = {
     note: string,
     pickupAt: string,
     payment: PaymentMethod,
+    expectedTotal: number, // what the confirm button said; refused if a price has changed since
     idempotencyKey: string,
   ) =>
     request<Order>(
       'POST',
       '/api/orders',
-      { items, note, pickup_at: pickupAt, payment_method: payment },
+      { items, note, pickup_at: pickupAt, payment_method: payment, expected_total_satang: expectedTotal },
       { 'Idempotency-Key': idempotencyKey },
     ),
-  draft: (id: string) => request<Draft>('GET', `/api/drafts/${encodeURIComponent(id)}`),
-  /** Dev only: type what a customer would send in LINE and read the bot's reply. */
-  devChat: (text: string) => request<{ reply: string }>('POST', '/api/dev/chat', { text }),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
@@ -163,16 +163,26 @@ export const api = {
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
+  shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
   shopSettings: () => request<{ settings: ShopSettings; slots: ShopSlot[] }>('GET', '/api/shop/settings'),
   shopUpdateSettings: (patch: { accepting_orders?: boolean; slot_capacity?: number }) =>
     request<ShopSettings>('PATCH', '/api/shop/settings', patch),
-  shopMenu: () => request<{ items: MenuItem[] }>('GET', '/api/shop/menu'),
+  shopMenu: () => request<{ items: MenuItem[]; is_owner: boolean }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
+
+  // These need the owner's PIN; without it they fail with code 'owner_required'.
+  ownerLogin: (pin: string) => request<void>('POST', '/api/shop/owner', { pin }),
+  ownerLogout: () => request<void>('DELETE', '/api/shop/owner'),
+  ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
+  ownerUpdateMenu: (id: number, input: MenuInput) => request<MenuItem>('PUT', `/api/shop/menu/${id}`, input),
+  ownerDeleteMenu: (id: number) => request<MenuItem>('DELETE', `/api/shop/menu/${id}`),
+  ownerRestoreMenu: (id: number) => request<MenuItem>('POST', `/api/shop/menu/${id}/restore`),
+  ownerReorderMenu: (ids: number[]) => request<void>('PUT', '/api/shop/menu-order', { ids }),
 }
 
 export const baht = (satang: number) =>
-  (satang / 100).toLocaleString('th-TH', { maximumFractionDigits: 2 }) + ' ฿'
+  (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0 }) + ' ฿'
 
 export const statusLabel: Record<Status, string> = {
   PENDING_PAYMENT: 'รอชำระเงิน',
@@ -187,6 +197,14 @@ export const statusLabel: Record<Status, string> = {
 /** "12:15" in the viewer's time zone. The shop and its customers share one. */
 export const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
+
+/** "" for today, otherwise "14 ธ.ค. " to put in front of a clock time. */
+export const dayPrefix = (iso: string) => {
+  const d = new Date(iso)
+  return d.toDateString() === new Date().toDateString()
+    ? ''
+    : d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short' }) + ' '
+}
 
 /** 600 -> "10:00" */
 export const minuteToClock = (m: number) =>
