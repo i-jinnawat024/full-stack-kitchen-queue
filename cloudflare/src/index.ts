@@ -350,7 +350,10 @@ const routes: Record<string, Handler> = {
     if (!period) throw invalid('period must be day, week or month')
     return json(await shop(c, 'sales', period, q.get('date') ?? undefined))
   }),
-  'GET /api/shop/backup': owner(backup),
+  'GET /api/shop/backup': async (c) => {
+    const key = /^Bearer (.+)$/.exec(c.req.headers.get('Authorization') ?? '')?.[1]
+    return (key && c.cfg.backupKey && sameSecret(key, c.cfg.backupKey) ? backup : owner(backup))(c)
+  },
   'POST /api/shop/restore': owner(async (c) => {
     const b = await input<{ version: number; at: number; replace: boolean }>(c.req, { version: is.int, at: is.int, replace: is.bool })
     if (!b.version || !b.at) throw badJson()
