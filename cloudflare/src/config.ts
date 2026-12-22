@@ -16,6 +16,7 @@ export interface Env {
   LINE_LOGIN_CHANNEL_ID?: string
   LIFF_ID?: string
   PROMPTPAY_ID?: string
+  BACKUP_KEY?: string
   SHOP_ALERT_LINE_USER_IDS?: string
   SHOP_ALERT_MINUTES?: string
 }
@@ -24,6 +25,7 @@ export interface Config {
   dev: boolean // accepts X-Dev-User instead of a LINE login; only ever on localhost (see index.ts)
   shopPin: string
   ownerPin: string // for changing the menu; staff only get the shop PIN
+  backupKey: string // lets a script download backups, and nothing else; empty = only the owner's login does
   sessionKeys: Record<SessionKind, string> // sign the logins; each holds its PIN, so a new PIN logs everyone out
   channelSecret: string // proves a webhook came from LINE
   accessToken: string // for sending LINE messages; empty = only log them (dev)
@@ -51,6 +53,7 @@ export function loadConfig(raw: Env): Config {
     dev,
     shopPin,
     ownerPin,
+    backupKey: env.BACKUP_KEY ?? '',
     sessionKeys: { shop: `${secret}:${shopPin}`, owner: `${secret}:${ownerPin}` },
     channelSecret: env.LINE_CHANNEL_SECRET ?? '',
     accessToken: env.LINE_CHANNEL_ACCESS_TOKEN ?? '',
@@ -63,6 +66,7 @@ export function loadConfig(raw: Env): Config {
   }
   const need = (ok: unknown, problem: string) => ok || c.problems.push(problem)
 
+  need(!c.backupKey || c.backupKey.length >= 32, 'BACKUP_KEY (at least 32 characters, or empty)')
   need(minutes >= 1, 'SHOP_ALERT_MINUTES (a number, 1 or more)')
   need(c.alertOwners.every((id) => /^U[0-9a-f]{32}$/.test(id)), 'SHOP_ALERT_LINE_USER_IDS (U and 32 characters each, not an @name)')
   if (c.promptPayId) {

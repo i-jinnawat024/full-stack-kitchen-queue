@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Store } from '../src/store'
-import { api, at, codeOf, cookiesOf, dish, errorCode, inShop, line, MINUTE, newOrder, newShop } from './helpers'
+import { loadConfig } from '../src/config'
+import { api, at, codeOf, cookiesOf, dish, env, errorCode, inShop, line, MINUTE, newOrder, newShop } from './helpers'
 
 beforeEach(newShop)
 
@@ -49,6 +50,24 @@ describe('backup', () => {
       expect((await api(path, { method, cookie: staff })).status).toBe(403)
     }
     expect(await (await api('/api/shop/settings', { cookie: staff })).json()).not.toHaveProperty('backup_at')
+  })
+
+  it('can be downloaded with the backup key, which opens nothing else', async () => {
+    const key = 'k'.repeat(32)
+    const get = (path: string, bearer: string) => api(path, { headers: { Authorization: `Bearer ${bearer}` } })
+    expect((await get('/api/shop/backup', key)).status).toBe(401) // no key set
+    env.BACKUP_KEY = key
+    try {
+      expect((await (await get('/api/shop/backup', key)).text()).trimEnd().split('\n').at(-1)).toContain('"kind":"end"')
+      expect((await get('/api/shop/backup', `${key}x`)).status).toBe(401)
+      for (const path of ['/api/shop/orders', '/api/shop/sales', '/api/shop/settings']) expect((await get(path, key)).status).toBe(401)
+      const start = await api('/api/shop/restore', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: { version: 1, at: 1 } })
+      expect(start.status).toBe(401)
+      env.BACKUP_KEY = 'short'
+      expect(loadConfig(env).problems.join()).toContain('BACKUP_KEY')
+    } finally {
+      delete env.BACKUP_KEY
+    }
   })
 
   it('brings everything back into an empty shop', async () => {
