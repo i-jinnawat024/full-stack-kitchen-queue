@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { api, ApiError, baht, errorText, hoursText, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
+import { dropCart, emptyCart, loadCart, saveCart, type CartEntry } from './cart'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -13,12 +14,6 @@ const SLOW_ACK_MS = 5 * 60_000
 // A cancelled or expired order stays on screen this long, so it does not just vanish.
 const SHOW_ENDED_MS = 60 * 60_000
 
-interface CartEntry {
-  key: string // same dish + same options = same line
-  item: MenuItem
-  qty: number
-  options: string[]
-}
 type Status = ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: number }
 
 const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().join(',')}`
@@ -27,41 +22,17 @@ const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().
 const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
   JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
 
-// The key of a cart that may have become an order. The stored copy survives
-// closing the page. This window's own copy comes first: another window that
-// sees the order clears the stored one, while this one may still send again.
-const KEY = 'cart-key'
-let ownKey = ''
-const stored = (key?: string) => {
-  try {
-    if (key !== undefined) localStorage.setItem(KEY, key)
-    return localStorage.getItem(KEY) ?? ''
-  } catch {
-    return '' // storage is switched off in this browser: the window's own copy has to do
-  }
-}
-const cartKey = {
-  get: () => ownKey || stored(),
-  keep: (key: string) => {
-    ownKey = key
-    stored(key)
-  },
-  /** That cart became an order. Another window's key stays. */
-  done: () => {
-    if (stored() === cartKey.get()) stored('')
-    ownKey = ''
-  },
-}
-
 export default function CustomerPage() {
   const [session, setSession] = useState<Session | null>(null)
   const [menu, setMenu] = useState<MenuItem[]>([])
   const [shop, setShop] = useState<Status | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
   const [now, setNow] = useState(() => Date.now()) // moves with each poll of the orders
-  const [cart, setCart] = useState<CartEntry[]>([])
-  const [note, setNote] = useState('')
-  const [method, setMethod] = useState<PaymentMethod>('cash') // what the customer tapped
+  const [saved] = useState(loadCart) // from before a reload, a new login or closing the page
+  const [cartKey, setCartKey] = useState(saved.key)
+  const [cart, setCart] = useState<CartEntry[]>(saved.lines)
+  const [note, setNote] = useState(saved.note)
+  const [method, setMethod] = useState<PaymentMethod>(saved.method) // what the customer tapped
   const [view, setView] = useState<'home' | 'cart'>('home')
   const [picking, setPicking] = useState<MenuItem | null>(null) // dish whose options are open
   const [asking, setAsking] = useState<Question | null>(null)
@@ -74,7 +45,9 @@ export default function CustomerPage() {
   // It stays even when the customer edits the cart after a failed try, or opens
   // the page again: that try may have reached the shop, and then the same key
   // gets that order back instead of making a second one.
-  const [unsure, setUnsure] = useState(false) // a try got no clear answer
+  const [unsure, setUnsure] = useState(saved.sent) // a try got no clear answer
+  const sent = unsure || submitting
+  useEffect(() => saveCart({ key: cartKey, lines: cart, note, method, sent }), [cartKey, cart, note, method, sent])
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
@@ -176,27 +149,30 @@ export default function CustomerPage() {
   }
 
   const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
+  const onScreen = (o: Order) =>
+    OPEN.includes(o.status) ||
+    (['CANCELLED', 'EXPIRED'].includes(o.status) && !hidden.includes(o.id) && now - Date.parse(o.updated_at) < SHOW_ENDED_MS)
   /** The cart became this order, so it is done with. */
   function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
-    cartKey.done()
+    dropCart(cartKey)
+    setCartKey(emptyCart().key)
     setUnsure(false)
     setCart([])
     setNote('')
     go('home')
     if (wanted.items.length > 0 && contents(o) !== contents(wanted)) {
       setError(`ออเดอร์ก่อนที่คุณแก้ถึงร้านไปแล้ว เป็นคิว ${o.order_no} ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ตรวจรายการในบิล`)
+    } else if (wanted.items.length > 0 && !onScreen(o)) {
+      setError(`อาหารในตะกร้านี้สั่งไปแล้ว เป็นคิว ${o.order_no} ซึ่งจบไปแล้ว ถ้าจะสั่งอีก เลือกเมนูใหม่ได้เลย`)
     }
   }
   // A try without an answer did reach the shop: its order shows up in the list.
   useEffect(() => {
-    const key = cartKey.get()
-    const o = !submitting && key && orders.find((o) => o.idempotency_key === key)
+    const o = session && !submitting && orders.find((o) => o.idempotency_key === cartKey)
     if (o) ordered(o, inCart())
-  }, [orders, submitting]) // the cart is read as it is at that moment
+  }, [session, orders, submitting]) // the cart is read as it is at that moment
 
   async function submit() {
-    const key = cartKey.get() || crypto.randomUUID()
-    cartKey.keep(key)
     const sent = inCart()
     setError('')
     setSubmitting(true)
@@ -206,7 +182,7 @@ export default function CustomerPage() {
         sent.note,
         sent.payment_method,
         total,
-        key,
+        cartKey,
       )
       shown.current = ++asked.current // a list asked for before this does not have the new order
       setOrders((list) => [created, ...list.filter((o) => o.id !== created.id)])
@@ -257,13 +233,7 @@ export default function CustomerPage() {
 
   // What the customer must act on (collect, pay) comes first.
   const urgency = (o: Order) => ['READY', 'PENDING_PAYMENT', 'PREPARING', 'CONFIRMED'].indexOf(o.status) + (OPEN.includes(o.status) ? 0 : 9)
-  const bills = orders
-    .filter(
-      (o) =>
-        OPEN.includes(o.status) ||
-        (['CANCELLED', 'EXPIRED'].includes(o.status) && !hidden.includes(o.id) && now - Date.parse(o.updated_at) < SHOW_ENDED_MS),
-    )
-    .sort((a, b) => urgency(a) - urgency(b))
+  const bills = orders.filter(onScreen).sort((a, b) => urgency(a) - urgency(b))
 
   const closedText = !shop.accepting_orders ? 'ร้านหยุดรับออเดอร์ชั่วคราว' : `ร้านปิดอยู่ เปิด ${hoursText(shop)}`
   const errorNote = error && (
