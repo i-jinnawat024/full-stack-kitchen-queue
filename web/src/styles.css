@@ -1523,6 +1523,13 @@ input.short {
 .try-sound {
   margin-top: 14px;
 }
+.backup-age {
+  margin-top: 10px;
+}
+.settings a.quiet {
+  color: inherit;
+  text-decoration: none;
+}
 .settings .notice {
   margin-top: 12px;
 }

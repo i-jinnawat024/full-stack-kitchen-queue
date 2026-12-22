@@ -14,9 +14,10 @@ export type ShopMethod =
   | 'createOrder' | 'transition' | 'markSeen' | 'getOrder' | 'ordersOf' | 'historyOf' | 'claimPaid' | 'denyPaid' | 'expiredOrders' | 'activeOrders'
   | 'sales' | 'shopStatus' | 'settings' | 'updateSettings'
   | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu' | 'setPhoto' | 'photo'
+  | 'backupStart' | 'backupPhoto' | 'backupOrders' | 'backupEnd' | 'backupAt' | 'restoreStart' | 'restoreLine'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
 // These change what the kitchen board shows.
-const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings']
+const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings', 'restoreStart', 'restoreLine']
 
 export type Result = { ok: unknown } | { refused: { status: number; code: string; message: string } }
 

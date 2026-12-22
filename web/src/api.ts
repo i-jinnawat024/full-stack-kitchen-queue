@@ -69,7 +69,7 @@ export interface ShopStatus {
 }
 
 /** What the shop's own screens get. */
-export type ShopSettings = ShopStatus & { is_owner: boolean }
+export type ShopSettings = ShopStatus & { is_owner: boolean; backup_at?: string } // backup_at: only for the owner
 
 export type Period = 'day' | 'week' | 'month'
 export interface Tally {

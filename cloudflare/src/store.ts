@@ -5,7 +5,7 @@
 // tx() adds "all or nothing" when a rule refuses half way through.
 import {
   ACTIVE, addDays, canTransition, checkCart, checkOptions, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
-  normalizeMenu, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
+  normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut,
   tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
@@ -109,6 +109,11 @@ const MIGRATIONS = [
   -- When the shop last looked for that money and did not find it.
   ALTER TABLE orders ADD COLUMN denied_at INTEGER;
   `,
+  `
+  ALTER TABLE shop_settings ADD COLUMN backup_at INTEGER; -- when the owner last took a complete backup
+  -- While a backup is being put back: the time that backup was made. The shop stays closed until it is done.
+  ALTER TABLE shop_settings ADD COLUMN restoring INTEGER;
+  `,
 ]
 
 export interface OrderRow {
@@ -139,6 +144,15 @@ export interface OrderItem {
 }
 export type Order = OrderRow & { items: OrderItem[] }
 export const HISTORY_PAGE = 20
+const BACKUP_PAGE = 200 // orders per line of a backup
+type Row = Record<string, SqlStorageValue>
+/** One line of a backup file. "backup" comes first and "end" last, so a file that was cut off shows. */
+type BackupLine =
+  | { kind: 'backup'; version: number; at: number }
+  | { kind: 'photo'; id: string; data: string } // base64
+  | { kind: 'menu'; menu_items: Row[]; menu_daily_sales: Row[]; daily_counters: Row[] }
+  | { kind: 'orders'; orders: { order: Row; items: Row[]; events: Row[] }[] }
+  | { kind: 'end'; orders: number; settings: Settings }
 const REVIVE_MS = 24 * 3_600_000 // how long the shop can bring back an expired order
 export type MyOrder = Order & { ahead: number } // orders in front of it
 
@@ -196,6 +210,7 @@ const ORDER_COLUMNS = `id, order_no, line_user_id, customer_name, status, total_
 // Money the shop has: cash changes hands with the food, a transfer when the shop has seen it.
 // A cancelled order is not income, even if it was paid: the shop gives that back.
 const EARNED = `(status = 'PICKED_UP' OR (paid_at IS NOT NULL AND status IN ('PREPARING', 'READY')))`
+const line = (l: BackupLine) => `${JSON.stringify(l)}\n`
 const marks = (list: unknown[]) => list.map(() => '?').join(',')
 
 export class Store {
@@ -472,6 +487,7 @@ export class Store {
   }
 
   updateSettings(patch: Partial<Settings>): Settings {
+    if (this.restoringFrom() !== null) throw restoring()
     const s = { ...this.settings(), ...patch }
     if ([s.open_minute, s.close_minute].some((m) => m < 0 || m >= 24 * 60)) throw invalid('เวลาเปิดปิดไม่ถูกต้อง')
     this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?',
@@ -572,6 +588,120 @@ export class Store {
 
   reorderMenu(ids: number[]) {
     this.tx(() => ids.forEach((id, i) => this.run('UPDATE menu_items SET sort_order = ? WHERE id = ?', i + 1, id)))
+  }
+
+  // ---- backup ----
+  // Everything but LINE messages, webhook events and PIN guesses: old messages must not be sent again.
+
+  /** What the backup starts with, and what to ask for next. Orders placed from now on are left out of it. */
+  backupStart(): { header: string; menu: string; photos: string[]; until: number } {
+    const items = this.rows<Row>('SELECT * FROM menu_items')
+    return {
+      header: line({ kind: 'backup', version: MIGRATIONS.length, at: this.now() }),
+      menu: line({
+        kind: 'menu', menu_items: items,
+        menu_daily_sales: this.rows('SELECT * FROM menu_daily_sales'),
+        daily_counters: this.rows('SELECT * FROM daily_counters'),
+      }),
+      photos: items.map((m) => m.photo as string | null).filter((p) => p !== null),
+      until: this.rows<{ n: number }>('SELECT COALESCE(MAX(rowid), 0) AS n FROM orders')[0].n,
+    }
+  }
+  backupPhoto(id: string): string {
+    return line({ kind: 'photo', id, data: Buffer.from(this.photo(id)).toString('base64') })
+  }
+  /** The next orders after row `after`; an empty text when there are none left. */
+  backupOrders(after: number, until: number): { text: string; count: number; last: number } {
+    const page = this.rows<Row & { rowid: number }>(
+      'SELECT rowid, * FROM orders WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?', after, until, BACKUP_PAGE)
+    if (page.length === 0) return { text: '', count: 0, last: after }
+    const orders = page.map(({ rowid: _, ...order }) => ({
+      order: order as Row,
+      items: this.rows<Row>('SELECT * FROM order_items WHERE order_id = ?', order.id),
+      events: this.rows<Row>('SELECT * FROM order_events WHERE order_id = ?', order.id),
+    }))
+    return { text: line({ kind: 'orders', orders }), count: page.length, last: page[page.length - 1].rowid }
+  }
+  /** The last line. Asked for only when all the others went out, so this backup counts as taken. */
+  backupEnd(orders: number): string {
+    this.run('UPDATE shop_settings SET backup_at = ?', this.now())
+    return line({ kind: 'end', orders, settings: this.settings() })
+  }
+  backupAt(): number | null {
+    return this.rows<{ t: number | null }>('SELECT backup_at AS t FROM shop_settings')[0].t
+  }
+  private restoringFrom(): number | null {
+    return this.rows<{ t: number | null }>('SELECT restoring AS t FROM shop_settings')[0].t
+  }
+
+  /**
+   * Closes the shop to put a backup back, line by line. With `replace` everything here is deleted first;
+   * without it, a shop that has anything refuses. The same backup again goes on where it stopped.
+   */
+  restoreStart(version: number, at: number, replace: boolean): { resumed: boolean } {
+    if (version > MIGRATIONS.length) throw invalid('ไฟล์สำรองมาจากระบบรุ่นใหม่กว่า deploy รุ่นล่าสุดก่อนแล้วกู้อีกครั้ง')
+    if (this.restoringFrom() === at) return { resumed: true }
+    this.tx(() => {
+      const [{ n }] = this.rows<{ n: number }>('SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM menu_items) AS n')
+      if (n > 0 && !replace) throw notEmpty()
+      for (const t of ['order_events', 'order_items', 'notifications', 'orders', 'menu_daily_sales', 'daily_counters', 'menu_items', 'menu_photos']) {
+        this.run(`DELETE FROM ${t}`)
+      }
+      this.run('UPDATE shop_settings SET accepting_orders = 0, restoring = ?', at)
+    })
+    return { resumed: false }
+  }
+  /** Puts one line of a backup back. Lines already here change nothing. The last one opens the shop again. */
+  restoreLine(text: string) {
+    if (this.restoringFrom() === null) throw invalid('ยังไม่ได้เริ่มกู้คืน')
+    let l: BackupLine
+    try {
+      l = JSON.parse(text)
+    } catch {
+      throw invalid('ไฟล์สำรองเสียหาย')
+    }
+    this.tx(() => {
+      switch (l.kind) {
+        case 'photo':
+          this.run('INSERT INTO menu_photos (id, data) VALUES (?, ?) ON CONFLICT DO NOTHING', l.id, new Uint8Array(Buffer.from(l.data, 'base64')).buffer)
+          break
+        case 'menu':
+          this.putBack('menu_items', l.menu_items)
+          this.putBack('menu_daily_sales', l.menu_daily_sales)
+          this.putBack('daily_counters', l.daily_counters)
+          break
+        case 'orders': {
+          // Nobody gets a LINE message now about something that happened back then.
+          const now = this.now()
+          this.putBack('orders', l.orders.map(({ order: o }) => ({
+            ...o,
+            ...(o.status === 'PENDING_PAYMENT' && o.pay_by !== null && Number(o.pay_by) <= now && { status: 'EXPIRED', pay_by: null }),
+            shop_alerted_at: o.shop_alerted_at ?? now,
+          })))
+          this.putBack('order_items', l.orders.flatMap((o) => o.items))
+          this.putBack('order_events', l.orders.flatMap((o) => o.events))
+          break
+        }
+        case 'end': {
+          const [{ n }] = this.rows<{ n: number }>('SELECT COUNT(*) AS n FROM orders')
+          if (n !== l.orders) throw invalid(`กู้ออเดอร์ได้ ${n} จาก ${l.orders} รายการ ยังไม่ครบ`)
+          this.run('UPDATE shop_settings SET restoring = NULL')
+          this.updateSettings(l.settings)
+          break
+        }
+        default:
+          throw invalid('ไฟล์สำรองเสียหาย')
+      }
+    })
+  }
+  private putBack(table: string, rows: Row[]) {
+    const known = new Set(this.rows<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name))
+    for (const row of rows) {
+      const cols = Object.keys(row)
+      // Column names go into the SQL, so only this table's own. One that an older backup lacks gets its default.
+      if (!cols.every((c) => known.has(c))) throw invalid('ไฟล์สำรองเสียหาย')
+      this.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${marks(cols)}) ON CONFLICT DO NOTHING`, ...Object.values(row))
+    }
   }
 
   // ---- background work ----

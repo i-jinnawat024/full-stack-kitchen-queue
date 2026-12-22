@@ -34,6 +34,8 @@ export const claimed = () =>
   new DomainError(409, 'claimed', 'แจ้งร้านว่าโอนแล้ว จึงยกเลิกเองไม่ได้ ทักร้านในแชทเพื่อยกเลิกและขอเงินคืน')
 export const tooLateToClaim = () =>
   new DomainError(409, 'too_late', 'คิวนี้จบไปแล้ว ถ้าโอนเงินแล้ว ส่งสลิปในแชทร้าน ร้านเปิดคิวนี้ต่อให้ได้')
+export const restoring = () => new DomainError(409, 'restoring', 'กำลังกู้คืนข้อมูล ร้านจะเปิดได้เมื่อกู้เสร็จ')
+export const notEmpty = () => new DomainError(409, 'not_empty', 'ร้านนี้มีข้อมูลอยู่แล้ว')
 export const notFound = () => new DomainError(404, 'not_found', 'ไม่พบรายการ')
 export const invalidTransition = () =>
   new DomainError(409, 'invalid_transition', 'เปลี่ยนสถานะนี้ไม่ได้แล้ว (อาจมีคนเปลี่ยนไปก่อน)')
