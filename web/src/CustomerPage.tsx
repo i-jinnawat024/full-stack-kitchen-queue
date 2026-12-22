@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { api, ApiError, baht, errorText, hoursText, msUntilOpening, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { api, ApiError, baht, errorText, hoursText, msUntilOpening, photoUrl, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
 import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
+import { EmptyPlate, OpenArt, OrderScene } from './art'
 import { ClosedSign } from './ClosedSign'
+import { History } from './History'
+import { Icon } from './icons'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -68,7 +71,9 @@ function Ordering({ session }: { session: Session }) {
   const [cart, setCart] = useState<CartEntry[]>(saved.lines)
   const [note, setNote] = useState(saved.note)
   const [method, setMethod] = useState<PaymentMethod>(saved.method) // what the customer tapped
-  const [view, setView] = useState<'home' | 'cart'>('home')
+  const [view, setView] = useState<'home' | 'cart' | 'orders'>(() =>
+    new URLSearchParams(location.search).get('view') === 'orders' ? 'orders' : 'home', // the link in the LINE chat
+  )
   const [picking, setPicking] = useState<MenuItem | null>(null) // dish whose options are open
   const [asking, setAsking] = useState<Question | null>(null)
   const [hidden, setHidden] = useState<string[]>([]) // ended orders the customer has put away
@@ -141,7 +146,12 @@ function Ordering({ session }: { session: Session }) {
 
   // A page left open must not go on saying "closed" after the shop has opened.
   useEffect(() => {
-    if (!shop || shop.open || !shop.accepting_orders) return
+    if (!shop || shop.open) return
+    if (!shop.accepting_orders) {
+      // A break ends when the kitchen says so. Once a minute, because every request counts against the free plan.
+      const t = setInterval(() => document.visibilityState === 'visible' && loadShop().catch(() => {}), 60_000)
+      return () => clearInterval(t)
+    }
     // Up to a minute late, so that everyone waiting does not ask at once.
     const t = setTimeout(() => loadShop().catch(() => {}), msUntilOpening(shop) + 2_000 + Math.random() * 58_000)
     return () => clearTimeout(t)
@@ -152,7 +162,12 @@ function Ordering({ session }: { session: Session }) {
   const methods = shop?.payment_methods ?? ['cash']
   const payment: PaymentMethod = methods.includes(method) ? method : 'cash'
 
+  const inBill = (item: MenuItem) => cart.filter((l) => l.item.id === item.id).reduce((s, l) => s + l.qty, 0)
+  /** How many more of it can be ordered, whatever the options. */
+  const room = (item: MenuItem) => (item.remaining ?? Infinity) - inBill(item)
+
   function add(item: MenuItem, options: string[], qty: number) {
+    if (qty > room(item)) return
     const key = lineKey(item.id, options)
     setCart((c) =>
       c.some((l) => l.key === key)
@@ -258,6 +273,24 @@ function Ordering({ session }: { session: Session }) {
     }
     loadOrders().catch(() => {})
   }
+  async function claimPaid(o: Order) {
+    try {
+      const updated = await api.claimPaid(o.id)
+      shown.current = ++asked.current // a list asked for before this does not know it yet
+      setOrders((list) => list.map((x) => (x.id === o.id ? updated : x)))
+    } catch (e) {
+      setError(errorText(e))
+      loadOrders().catch(() => {})
+    }
+  }
+  const askClaim = (o: Order) =>
+    setAsking({
+      title: `โอน ${baht(o.total_satang)} แล้ว?`,
+      detail: 'ร้านจะเช็คยอดในบัญชี แล้วเริ่มทำเมื่อเห็นเงินเข้า หลังแจ้งแล้วจะยกเลิกคิวเองไม่ได้',
+      yes: 'โอนแล้ว แจ้งร้าน',
+      no: 'ยังไม่ได้โอน',
+      run: () => claimPaid(o),
+    })
   const askCancel = (o: Order) =>
     setAsking({
       title: `ยกเลิกคิว ${o.order_no}?`,
@@ -280,6 +313,7 @@ function Ordering({ session }: { session: Session }) {
       {error}
     </p>
   )
+  const hasPhotos = menu.some((m) => m.photo) // then every row keeps the space, so the names line up
   const dialogs = asking && <Confirm question={asking} onClose={() => setAsking(null)} />
 
   if (view === 'cart') {
@@ -299,7 +333,7 @@ function Ordering({ session }: { session: Session }) {
                 {l.options.length > 0 && <em>{l.options.join(', ')}</em>}
                 <span className="soft">{baht(l.item.price_satang * l.qty)}</span>
               </div>
-              <Stepper qty={l.qty} max={MAX_QTY} onChange={(d) => changeQty(l.key, d)} label={l.item.name} />
+              <Stepper qty={l.qty} max={Math.min(MAX_QTY, l.qty + Math.max(0, room(l.item)))} onChange={(d) => changeQty(l.key, d)} label={l.item.name} />
             </div>
           ))}
           {cart.length === 0 && <p>ยังไม่มีอาหารในบิล</p>}
@@ -346,6 +380,7 @@ function Ordering({ session }: { session: Session }) {
           ) : (
             <p className="soft">จ่ายเงินที่ร้านตอนมารับอาหาร</p>
           )}
+          {session.name && <p className="soft">ร้านจะเห็นชื่อไลน์ของคุณ ({session.name}) ไว้เรียกตอนรับอาหาร</p>}
         </section>
 
         <div className="dock">
@@ -361,18 +396,61 @@ function Ordering({ session }: { session: Session }) {
     )
   }
 
+  if (view === 'orders') {
+    const current = bills.filter((o) => OPEN.includes(o.status))
+    return (
+      <main className="customer">
+        <header className="sign">
+          <button className="round" onClick={() => go('home')} aria-label="กลับไปเมนู">
+            ‹
+          </button>
+          <h1>ออเดอร์ของฉัน</h1>
+        </header>
+        {errorNote}
+        {current.length > 0 && (
+          <section className="bills" aria-label="คิวตอนนี้">
+            {current.map((o, i) => (
+              <Bill key={o.id} order={o} now={now} open={i === 0} onClaim={askClaim} onCancel={askCancel} onHide={() => {}} />
+            ))}
+          </section>
+        )}
+        <section className="sheet-paper">
+          <h2>ที่ผ่านมา</h2>
+          {/* Asked again whenever one of the latest orders ends. */}
+          <History changed={orders.filter((o) => !OPEN.includes(o.status)).map((o) => o.id).join()} />
+        </section>
+        {dialogs}
+      </main>
+    )
+  }
+
+  const queueText = shop.queue > 0 ? `มี ${shop.queue} คิวรออยู่` : 'ไม่มีคิวรอ สั่งได้เลย'
+  const corner = (
+    <>
+      {session.mode === 'dev' && <span className="tag">ทดสอบ: {session.name}</span>}
+      {orders.length > 0 && (
+        <button className="to-orders" onClick={() => go('orders')}>
+          <Icon name="receipt" />
+          ออเดอร์ของฉัน
+        </button>
+      )}
+    </>
+  )
+
   return (
-    <main className="customer">
+    <main className={`customer home ${bills.length > 0 ? 'with-bills' : ''}`}>
       {/* Someone waiting for food needs their queue number first, so the big sign stays away. */}
       {!shop.open && bills.length === 0 ? (
-        <ClosedSign name={SHOP_NAME} shop={shop} tag={session.mode === 'dev' ? `ทดสอบ: ${session.name}` : undefined} />
+        <ClosedSign name={SHOP_NAME} shop={shop} action={corner} />
       ) : (
-        <header className="sign">
-          <div>
+        <header className={`front ${bills.length > 0 ? 'small' : ''}`}>
+          <div className="front-top">
             <h1>{SHOP_NAME}</h1>
-            <p>{!shop.open ? closedText : waiting ? `เปิด ${hoursText(shop)}` : shop.queue > 0 ? `ตอนนี้มี ${shop.queue} คิวรออยู่` : 'ไม่มีคิวรอ สั่งได้เลย'}</p>
+            {corner}
           </div>
-          {session.mode === 'dev' && <span className="tag">ทดสอบ: {session.name}</span>}
+          {bills.length === 0 && <p className="front-state">{queueText}</p>}
+          <p>{shop.open ? `เปิด ${hoursText(shop)}` : closedText}</p>
+          {bills.length === 0 && <OpenArt />}
         </header>
       )}
 
@@ -380,7 +458,7 @@ function Ordering({ session }: { session: Session }) {
       {bills.length > 0 && (
         <section className="bills" aria-label="คิวของคุณ">
           {bills.map((o, i) => (
-            <Bill key={o.id} order={o} now={now} open={i === 0} onCancel={askCancel} onHide={() => setHidden((h) => [...h, o.id])} />
+            <Bill key={o.id} order={o} now={now} open={i === 0} onClaim={askClaim} onCancel={askCancel} onHide={() => setHidden((h) => [...h, o.id])} />
           ))}
           {!friend && (
             <div className="notice friend">
@@ -408,18 +486,19 @@ function Ordering({ session }: { session: Session }) {
         <ul className="menu">
           {menu.map((m) => {
             const soldOut = m.remaining === 0
-            const chosen = cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)
+            const chosen = inBill(m)
             return (
               <li key={m.id}>
                 {/* The whole row is the button: a big target for a thumb. */}
-                <button disabled={soldOut} onClick={() => (m.options.length > 0 ? setPicking(m) : add(m, [], 1))}>
+                <button disabled={room(m) <= 0} onClick={() => (m.options.length > 0 ? setPicking(m) : add(m, [], 1))}>
+                  {hasPhotos && (m.photo ? <img className="thumb" src={photoUrl(m.photo)} alt="" loading="lazy" /> : <span className="thumb"><EmptyPlate /></span>)}
                   <span className="dish">
                     <span className="name">{m.name}</span>
-                    <span className="leader" aria-hidden="true" />
                     <span className="price">{soldOut ? 'หมดแล้ว' : baht(m.price_satang)}</span>
                     {!soldOut && m.remaining !== null && m.remaining <= 5 && <span className="few">เหลือ {m.remaining} ที่</span>}
                   </span>
-                  {!soldOut && <span className={`add ${chosen > 0 ? 'has' : ''}`}>{chosen > 0 ? chosen : '+'}</span>}
+                  {/* The key makes it a new element with each tap, so it hops again. */}
+                  {!soldOut && <span key={chosen} className={`add ${chosen > 0 ? 'has' : ''}`}>{chosen > 0 ? chosen : '+'}</span>}
                 </button>
               </li>
             )
@@ -436,7 +515,7 @@ function Ordering({ session }: { session: Session }) {
         </div>
       )}
       {picking && (
-        <DishSheet key={picking.id} item={picking} onClose={() => setPicking(null)} onAdd={(options, qty) => add(picking, options, qty)} />
+        <DishSheet key={picking.id} item={picking} room={room(picking)} onClose={() => setPicking(null)} onAdd={(options, qty) => add(picking, options, qty)} />
       )}
       {dialogs}
     </main>
@@ -446,29 +525,33 @@ function Ordering({ session }: { session: Session }) {
 function headline(o: Order): [string, string] {
   switch (o.status) {
     case 'PENDING_PAYMENT':
+      if (o.claimed_at) return ['รอร้านเช็คเงิน', 'แจ้งร้านแล้ว คิวนี้จะไม่หมดเวลา ร้านเริ่มทำเมื่อเห็นเงินเข้า']
+      if (o.denied_at) return ['ร้านยังไม่เห็นเงิน', 'ถ้าโอนแล้ว ส่งสลิปในแชทร้าน แล้วกดโอนแล้วอีกครั้ง']
       return ['โอนเงินเพื่อยืนยันคิว', 'ร้านจะเริ่มทำเมื่อเห็นเงินเข้า']
     case 'CONFIRMED':
       return ['ส่งถึงร้านแล้ว', 'รอร้านกดรับสักครู่']
     case 'PREPARING':
-      return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', 'ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก']
+      return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', `${o.paid_at ? 'ร้านได้รับเงินแล้ว ' : ''}ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก`]
     case 'READY':
       return ['เสร็จแล้ว มารับได้เลย', 'บอกเลขคิวนี้ที่ร้าน']
     case 'EXPIRED':
-      return ['หมดเวลาโอนเงิน', 'ร้านไม่ได้ทำคิวนี้ ถ้าโอนไปแล้วให้ติดต่อร้าน']
+      return ['หมดเวลาโอนเงิน', 'ถ้าโอนไปแล้ว ส่งสลิปในแชทร้าน ร้านเปิดคิวนี้ต่อให้ได้']
     default:
       return ['คิวนี้ถูกยกเลิกแล้ว', 'ร้านไม่ได้ทำคิวนี้ สอบถามร้านได้']
   }
 }
 
 /** The customer's bill: white while they wait, green when the food is ready. */
-function Bill({ order: o, now, open, onCancel, onHide }: { order: Order; now: number; open: boolean; onCancel: (o: Order) => void; onHide: () => void }) {
+function Bill({ order: o, now, open, onClaim, onCancel, onHide }: { order: Order; now: number; open: boolean; onClaim: (o: Order) => void; onCancel: (o: Order) => void; onHide: () => void }) {
   const [title, hint] = headline(o)
   const ended = !OPEN.includes(o.status)
-  const unpaid = o.status === 'PENDING_PAYMENT'
-  const slow = o.status === 'CONFIRMED' && now - Date.parse(o.created_at) > SLOW_ACK_MS
-  const pay = o.payment_method === 'cash' ? 'จ่ายที่ร้าน' : o.paid_at ? 'โอนแล้ว' : 'รอโอน'
+  const claimed = o.status === 'PENDING_PAYMENT' && !!o.claimed_at
+  const unpaid = o.status === 'PENDING_PAYMENT' && !claimed // then no QR either, or they might pay twice
+  const slow = (claimed || o.status === 'CONFIRMED') && now - Date.parse(o.claimed_at ?? o.created_at) > SLOW_ACK_MS
+  const pay = o.payment_method === 'cash' ? 'จ่ายที่ร้าน' : o.paid_at ? 'โอนแล้ว' : claimed ? 'รอร้านเช็ค' : 'รอโอน'
   return (
-    <article className={`bill ${o.status === 'READY' ? 'ready' : ended ? 'ended' : ''}`}>
+    <article className={`bill ${o.status === 'READY' ? 'ready' : o.status === 'PREPARING' ? 'cooking' : ended ? 'ended' : ''}`}>
+      {open && <OrderScene status={o.status} />}
       <div className="bill-top">
         <div className="queue">
           <span>คิว</span>
@@ -476,10 +559,11 @@ function Bill({ order: o, now, open, onCancel, onHide }: { order: Order; now: nu
         </div>
         <div aria-live="polite">
           <h2>{title}</h2>
-          <p>{slow ? 'ร้านยังไม่กดรับ โทรหรือทักหาร้านเพื่อยืนยัน' : hint}</p>
+          <p>{slow ? (claimed ? 'ร้านยังไม่ตอบ ส่งสลิปในแชทร้านได้เลย คิวนี้ไม่หมดเวลา' : 'ร้านยังไม่กดรับ โทรหรือทักหาร้านเพื่อยืนยัน') : hint}</p>
         </div>
       </div>
-      {unpaid && <Pay order={o} />}
+      {!unpaid && !claimed && !ended && <Track status={o.status} />}
+      {unpaid && <Pay order={o} onClaim={() => onClaim(o)} />}
       {ended ? (
         <button className="text" onClick={onHide}>
           เก็บบิลนี้
@@ -505,8 +589,27 @@ function Bill({ order: o, now, open, onCancel, onHide }: { order: Order; now: nu
   )
 }
 
+const STEPS: [Order['status'], string][] = [
+  ['CONFIRMED', 'ถึงร้าน'],
+  ['PREPARING', 'กำลังทำ'],
+  ['READY', 'มารับได้'],
+]
+/** How far the order has come. */
+function Track({ status }: { status: Order['status'] }) {
+  const at = STEPS.findIndex(([s]) => s === status)
+  return (
+    <ol className="track">
+      {STEPS.map(([s, label], i) => (
+        <li key={s} className={i <= at ? 'done' : ''} aria-current={i === at ? 'step' : undefined}>
+          {label}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 /** The QR and countdown for a PromptPay order that is waiting for the transfer. */
-function Pay({ order }: { order: Order }) {
+function Pay({ order, onClaim }: { order: Order; onClaim: () => void }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
@@ -521,16 +624,20 @@ function Pay({ order }: { order: Order }) {
       <p className={left <= 60 ? 'urgent' : ''}>
         {left > 0 ? `โอนภายใน ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} นาที` : 'หมดเวลาแล้ว อย่าเพิ่งโอน'}
       </p>
+      <button className="main big" onClick={onClaim}>
+        โอนแล้ว แจ้งร้าน
+      </button>
     </div>
   )
 }
 
 /** Options and quantity for one dish. */
-function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => void; onAdd: (options: string[], qty: number) => void }) {
+function DishSheet({ item, room, onClose, onAdd }: { item: MenuItem; room: number; onClose: () => void; onAdd: (options: string[], qty: number) => void }) {
   const [chosen, setChosen] = useState<string[]>([])
   const [qty, setQty] = useState(1)
   return (
     <Sheet title={item.name} onClose={onClose}>
+      {item.photo && <img className="photo" src={photoUrl(item.photo)} alt="" />}
       <div className="options">
         {item.options.map((o) => (
           <label key={o} className="choice">
@@ -544,7 +651,7 @@ function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => vo
         ))}
       </div>
       <div className="sheet-foot">
-        <Stepper qty={qty} min={1} max={Math.min(MAX_QTY, item.remaining ?? MAX_QTY)} onChange={(d) => setQty((q) => q + d)} label={item.name} />
+        <Stepper qty={qty} min={1} max={Math.min(MAX_QTY, room)} onChange={(d) => setQty((q) => q + d)} label={item.name} />
         <button
           className="main wide grow"
           onClick={() => {

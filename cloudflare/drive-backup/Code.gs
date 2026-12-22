@@ -1,0 +1,76 @@
+// Saves the shop's backup to Google Drive every night. Runs in the owner's own
+// Google account (script.google.com), so no computer has to stay on.
+// How to set it up: "สำรองอัตโนมัติลง Google Drive" in cloudflare/README.md.
+//
+// Project Settings > Script Properties needs:
+//   SHOP_URL    https://order.<account>.workers.dev
+//   BACKUP_KEY  the same value as in cloudflare/secrets.env; it can only download backups
+
+const KEEP_DAYS = 30
+const FILE_NAME = /^shop-backup-\d{4}-\d\d-\d\d_\d{4}\.jsonl$/
+
+/** Run this one by hand, once. It makes the folder and the nightly schedule, and takes the first backup. */
+function setup() {
+  const props = PropertiesService.getScriptProperties()
+  if (!props.getProperty('FOLDER_ID')) {
+    props.setProperty('FOLDER_ID', DriveApp.createFolder('ไฟล์สำรองร้าน (ห้ามแชร์)').getId())
+  }
+  const name = saveBackup()
+  ScriptApp.getProjectTriggers().forEach((t) => ScriptApp.deleteTrigger(t))
+  // Some time between 4 and 5 in the morning, before the shop's day turns over at 5.
+  ScriptApp.newTrigger('nightly').timeBased().everyDays(1).atHour(4).inTimezone('Asia/Bangkok').create()
+  console.log(`Saved ${name}. The next one is tonight.`)
+}
+
+/** What the schedule runs. */
+function nightly() {
+  try {
+    saveBackup()
+  } catch (e) {
+    MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'สำรองข้อมูลร้านไม่สำเร็จ',
+      `คืนนี้ไม่ได้ไฟล์สำรอง ไฟล์เก่าใน Drive ยังอยู่ครบ\n\nสาเหตุ: ${e.message}\n\nระบบจะลองใหม่คืนพรุ่งนี้ ระหว่างนี้กดดาวน์โหลดเองได้ที่หน้า /shop แท็บร้าน`)
+    throw e // so it also shows as failed in the list of executions
+  }
+}
+
+function saveBackup() {
+  const props = PropertiesService.getScriptProperties()
+  const url = (props.getProperty('SHOP_URL') || '').trim().replace(/\/+$/, '')
+  const key = (props.getProperty('BACKUP_KEY') || '').trim()
+  if (!url.startsWith('https://') || !key) throw new Error('ใส่ SHOP_URL (ขึ้นต้นด้วย https://) และ BACKUP_KEY ใน Script Properties ก่อน')
+
+  const res = UrlFetchApp.fetch(`${url}/api/shop/backup`, {
+    headers: { Authorization: `Bearer ${key}` }, followRedirects: false, muteHttpExceptions: true,
+  })
+  if (res.getResponseCode() !== 200) {
+    throw new Error(`ร้านตอบ ${res.getResponseCode()}: ${res.getContentText().slice(0, 300)}`)
+  }
+  const text = res.getContentText('UTF-8')
+  if (!isComplete(text)) throw new Error('ไฟล์มาไม่ครบ จึงไม่ได้บันทึก')
+
+  const folder = DriveApp.getFolderById(props.getProperty('FOLDER_ID'))
+  const name = `shop-backup-${Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd_HHmm')}.jsonl`
+  folder.createFile(name, text, 'application/jsonl')
+  removeOld(folder) // only after a good new one: if backups stop working, the old ones stay
+  return name
+}
+
+/** The shop writes the "end" line last, so a file that was cut off does not have it. */
+function isComplete(text) {
+  const lines = text.trimEnd().split('\n')
+  try {
+    return JSON.parse(lines[0]).kind === 'backup' && JSON.parse(lines[lines.length - 1]).kind === 'end'
+  } catch {
+    return false
+  }
+}
+
+/** Moves this script's own files to the trash after KEEP_DAYS. Anything else in the folder is left alone. */
+function removeOld(folder) {
+  const oldest = Date.now() - KEEP_DAYS * 24 * 60 * 60 * 1000
+  const files = folder.getFiles()
+  while (files.hasNext()) {
+    const f = files.next()
+    if (FILE_NAME.test(f.getName()) && f.getDateCreated().getTime() < oldest) f.setTrashed(true)
+  }
+}

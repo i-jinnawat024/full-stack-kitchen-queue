@@ -1,15 +1,24 @@
-// Makes secrets.env with random PINs. Never touches one that exists.
+// Makes secrets.env with random PINs. One that exists only gets a BACKUP_KEY, if it has none yet.
 import { randomBytes, randomInt } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { parseEnv } from 'node:util'
 
 const file = new URL('../secrets.env', import.meta.url)
+const backupKey = randomBytes(32).toString('hex')
 if (existsSync(file)) {
-  console.error('cloudflare/secrets.env already exists; edit it instead')
-  process.exit(1)
+  const old = readFileSync(file, 'utf8')
+  if (parseEnv(old).BACKUP_KEY) {
+    console.error('cloudflare/secrets.env already exists; edit it instead')
+    process.exit(1)
+  }
+  // The last one counts, so an empty BACKUP_KEY= further up does no harm.
+  appendFileSync(file, `${old.endsWith('\n') ? '' : '\n'}\n# Lets the Google Drive script download backups, and nothing else.\nBACKUP_KEY=${backupKey}\n`)
+  console.log('Added BACKUP_KEY to cloudflare/secrets.env. Nothing else was changed. Next: npm run deploy')
+  process.exit(0)
 }
 // No characters that are easy to mix up on a tablet (0 o 1 l i).
 const pin = () => Array.from({ length: 8 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[randomInt(31)]).join('')
-const values = { SHOP_PIN: pin(), OWNER_PIN: pin(), SESSION_SECRET: randomBytes(32).toString('hex') }
+const values = { SHOP_PIN: pin(), OWNER_PIN: pin(), SESSION_SECRET: randomBytes(32).toString('hex'), BACKUP_KEY: backupKey }
 const text = readFileSync(new URL('../secrets.example.env', import.meta.url), 'utf8')
   .replace(/^# npm run setup.*\n\n/, '# Passwords and keys of the real shop. Never commit or share this file.\n\n')
   .replace(/^(\w+)=$/gm, (line, key) => (values[key] ? `${key}=${values[key]}` : line))

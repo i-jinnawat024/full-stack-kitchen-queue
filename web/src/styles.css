@@ -116,6 +116,14 @@ button:disabled {
   font-weight: 600;
   white-space: nowrap;
 }
+.quiet.danger {
+  border-color: var(--red);
+  color: var(--red);
+}
+.quiet.danger:active {
+  background: var(--red);
+  color: #fff;
+}
 .text {
   padding: 8px 0;
   white-space: nowrap;
@@ -287,6 +295,136 @@ input.short {
   flex: none;
 }
 
+.file {
+  position: relative;
+  cursor: pointer;
+}
+.file:focus-within {
+  outline: 3px solid var(--navy);
+  outline-offset: 2px;
+}
+.file input[type='file'] {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/* A dish's photo: small in a list, across the sheet when it is open. */
+.thumb {
+  flex: none;
+  width: 72px;
+  height: 72px;
+  border-radius: 8px;
+  background: var(--ground);
+  object-fit: cover;
+}
+.photo {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 8px;
+  background: var(--ground);
+  object-fit: cover;
+}
+
+/* The owner's form for a dish. Only the middle scrolls: saving is always in reach. */
+.sheet:has(> .dish-form) {
+  padding-bottom: 0;
+}
+.dish-card {
+  display: flex;
+  gap: 18px;
+  padding: 8px 0 20px;
+}
+.dish-card .field:first-child {
+  margin-top: 0;
+}
+.dish-photo {
+  flex: none;
+  width: clamp(112px, 34%, 168px);
+}
+.dish-photo .file {
+  display: block;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--ground);
+}
+.dish-photo img,
+.dish-photo svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.dish-photo circle {
+  fill: var(--paper);
+  stroke: var(--line);
+  stroke-width: 1.5;
+}
+.dish-photo .file span {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 6px;
+  background: rgb(27 37 41 / 0.78);
+  color: #fff;
+  font-weight: 600;
+  text-align: center;
+}
+.dish-photo .text {
+  display: block;
+  margin: 0 auto;
+}
+.unit,
+.field > .unit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 400;
+}
+.unit input {
+  width: 96px;
+  flex: none;
+}
+.dish-form section {
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+}
+.dish-form h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+.dish-form section > .actions,
+.dish-form section > .unit {
+  margin-top: 12px;
+}
+.dish-options {
+  margin-top: 8px;
+}
+.dish-options li {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 48px;
+  overflow-wrap: anywhere;
+}
+.dish-options li + li {
+  border-top: 1px solid var(--ground);
+}
+.dish-save {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 8px;
+  margin: 0 -20px;
+  padding: 12px 20px calc(16px + env(safe-area-inset-bottom));
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+}
+
 /* Dishes on a bill or a ticket. */
 .lines {
   display: grid;
@@ -372,6 +510,108 @@ input.short {
   color: var(--ink-soft);
   font-size: 0.85rem;
 }
+/* Open: the daytime twin of the closed poster. The stool stands on the edge of the menu. */
+.front {
+  position: relative;
+  padding: 16px 20px 26px;
+  background: #ffce5c;
+  overflow: hidden;
+}
+.front-top {
+  position: relative;
+  z-index: 1; /* above the steam */
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.front-top .tag {
+  order: 1; /* the first to go to the next line */
+}
+.front-top h1 {
+  flex: 1 1 auto;
+  font-size: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.front.small {
+  padding-bottom: 14px;
+}
+.front-state {
+  max-width: 62%;
+  margin: 26px 0 6px;
+  font-size: clamp(2rem, 10vw, 2.75rem);
+  font-weight: 600;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+.front-state + p {
+  min-height: 4em;
+}
+.open-art {
+  position: absolute;
+  right: 14px;
+  bottom: 0;
+  width: 122px;
+  overflow: visible;
+}
+.to-orders {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 14px 0 10px;
+  border-radius: 22px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 1rem;
+  font-weight: 600;
+}
+/* The food: a plate of rice with basil and a fried egg. */
+.rice {
+  fill: #fffaf0;
+}
+.basil {
+  fill: #2f7d3b;
+}
+.egg {
+  fill: #fff;
+  stroke: #e9c98d;
+  stroke-width: 2;
+}
+.yolk {
+  fill: #ff9f1c;
+}
+.dish-rim {
+  fill: #dfeaf0;
+}
+.steam {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 5;
+  stroke-linecap: round;
+  animation: steam 2.6s ease-in-out infinite;
+}
+.plate {
+  animation: serve 0.6s 0.2s cubic-bezier(0.3, 1.5, 0.6, 1) backwards;
+}
+@keyframes steam {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  45% {
+    opacity: 0.95;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+@keyframes serve {
+  from {
+    opacity: 0;
+    transform: translateY(-46px);
+  }
+}
 .sheet-paper {
   padding: 20px;
   background: var(--paper);
@@ -386,21 +626,208 @@ input.short {
   background: var(--paper);
   font-weight: 400;
 }
-/* White while they wait, solid green when the food is ready. */
+/* White while they wait, dark at the stove, solid green when the food is ready. */
 .bill {
   padding: 18px;
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: 12px;
-  transition: background-color 0.4s;
+  overflow: hidden;
+  transition:
+    background-color 0.4s,
+    color 0.4s;
+}
+.bill.cooking {
+  background: var(--navy);
+  border-color: var(--navy);
+  color: #fff;
 }
 .bill.ready {
   background: var(--green);
   border-color: var(--green);
   color: #fff;
 }
+.bill.cooking em,
 .bill.ready em {
   color: inherit;
+}
+/* The order at the stove. */
+.scene {
+  margin: -18px -18px 16px;
+  background: #ffce5c;
+}
+.cooking .scene {
+  background: #122838;
+}
+.ready .scene {
+  background: #115239;
+}
+.scene svg {
+  display: block;
+  width: 100%;
+  max-height: 190px;
+}
+.pan {
+  fill: #33424a;
+}
+.pan-rim,
+.handle {
+  fill: none;
+  stroke: #1b2529;
+  stroke-width: 7;
+  stroke-linecap: round;
+}
+.handle {
+  stroke: #8a4b22;
+  stroke-width: 9;
+}
+.burner {
+  fill: #59666c;
+}
+.cooking .pan {
+  fill: #52636c;
+}
+.cooking .pan-rim {
+  stroke: #8496a0;
+}
+.outer {
+  fill: #f2581e;
+}
+.inner {
+  fill: #ffce5c;
+}
+.flames path {
+  transform-origin: 150px 142px;
+  animation: flicker 0.5s ease-in-out infinite alternate;
+}
+.flames .inner {
+  animation-duration: 0.36s;
+}
+.pork {
+  fill: #c9793d;
+}
+.leaf {
+  fill: #5cb85f;
+}
+.chili {
+  fill: #ee4a37;
+}
+.wok.tossing {
+  transform-origin: 150px 108px;
+  animation: toss 1.5s ease-in-out infinite;
+}
+.bit {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: fly 1.5s infinite;
+}
+.bit:nth-child(2) {
+  --high: -52px;
+  --turn: -300deg;
+}
+.bit:nth-child(3) {
+  --high: -34px;
+  --turn: 200deg;
+}
+.bit:nth-child(4) {
+  --high: -46px;
+}
+.slip-art {
+  transform-origin: 54px 0;
+  animation: sway 3s ease-in-out infinite alternate;
+}
+.slip-art .paper {
+  fill: #fff;
+}
+.string,
+.ink-lines {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+.ink-lines {
+  stroke: #9aa7ad;
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+@keyframes flicker {
+  from {
+    transform: scale(1, 0.86);
+  }
+  to {
+    transform: scale(0.95, 1.08);
+  }
+}
+@keyframes toss {
+  0%,
+  55%,
+  100% {
+    transform: none;
+  }
+  12% {
+    transform: rotate(5deg) translateY(4px);
+  }
+  26% {
+    transform: rotate(-9deg) translateY(-6px);
+  }
+}
+@keyframes fly {
+  0%,
+  18%,
+  72%,
+  100% {
+    transform: none;
+    animation-timing-function: cubic-bezier(0.2, 0.7, 0.5, 1);
+  }
+  45% {
+    transform: translateY(var(--high, -42px)) rotate(var(--turn, 180deg));
+    animation-timing-function: cubic-bezier(0.5, 0, 0.8, 0.4);
+  }
+}
+@keyframes sway {
+  from {
+    transform: rotate(-5deg);
+  }
+  to {
+    transform: rotate(5deg);
+  }
+}
+.track {
+  display: flex;
+  gap: 6px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.track li {
+  position: relative;
+  flex: 1;
+  padding-top: 12px;
+  font-size: 0.95rem;
+  opacity: 0.75;
+}
+.track li::before,
+.track li::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 6px;
+  border-radius: 3px;
+  background: currentColor;
+  opacity: 0.25;
+}
+.track li::after {
+  opacity: 1;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.6s;
+}
+.track .done::after {
+  transform: none;
+}
+.track [aria-current] {
+  font-weight: 600;
+  opacity: 1;
 }
 .bill.ended {
   background: var(--ground);
@@ -419,7 +846,7 @@ input.short {
 .queue {
   flex: none;
   padding-right: 18px;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid color-mix(in srgb, currentColor 25%, transparent);
 }
 .queue span {
   display: block;
@@ -438,7 +865,7 @@ input.short {
 }
 .bill details {
   margin-top: 14px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent);
 }
 .bill summary {
   display: flex;
@@ -490,23 +917,31 @@ input.short {
 .dish {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 8px;
+  display: grid;
 }
 .name {
-  font-size: 1.1rem;
-  max-width: 100%;
+  font-size: 1.15rem;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
-.leader {
-  flex: 1;
-  min-width: 16px;
-}
 .price {
-  font-size: 1.1rem;
   font-weight: 600;
+}
+.menu .thumb {
+  width: 84px;
+  height: 84px;
+  border-radius: 12px;
+}
+.menu .thumb svg {
+  display: block;
+  margin: 12% auto 0;
+  width: 88%;
+  fill: #fff;
+  stroke: #cfd8dc;
+  stroke-width: 3;
+}
+.menu button:disabled .thumb {
+  filter: grayscale(1);
 }
 .few {
   width: 100%;
@@ -518,10 +953,10 @@ input.short {
   flex: none;
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
-  border: 1px solid var(--navy);
-  border-radius: 8px;
+  width: 44px;
+  height: 44px;
+  border: 2px solid var(--navy);
+  border-radius: 50%;
   color: var(--navy);
   font-size: 1.35rem;
   font-weight: 600;
@@ -530,6 +965,12 @@ input.short {
 .add.has {
   background: var(--navy);
   color: #fff;
+  animation: hop 0.35s;
+}
+@keyframes hop {
+  40% {
+    transform: translateY(-9px) scale(1.12);
+  }
 }
 .cart-line {
   display: flex;
@@ -543,6 +984,37 @@ input.short {
 .sheet-paper > .soft {
   margin-top: 16px;
 }
+/* Orders that are over. */
+.past {
+  border-bottom: 1px solid var(--line);
+}
+.past summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  cursor: pointer;
+  list-style: none;
+}
+.past summary::-webkit-details-marker {
+  display: none;
+}
+.past-what,
+.past-sum {
+  display: grid;
+  align-content: start;
+}
+.past-what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.past-sum {
+  flex: none;
+  text-align: right;
+}
+.past[open] {
+  padding-bottom: 14px;
+}
 .dock {
   position: fixed;
   inset: auto 0 0;
@@ -555,6 +1027,14 @@ input.short {
   background: var(--paper);
   border-top: 1px solid var(--line);
 }
+.dock {
+  animation: dock-in 0.3s ease-out;
+}
+@keyframes dock-in {
+  from {
+    transform: translateY(100%);
+  }
+}
 
 /* Closed: a night-time poster. The stool stands on the edge of the menu below,
    as it does on the table. Its red belongs to the stool, not to a status. */
@@ -566,11 +1046,15 @@ input.short {
 }
 .closed-name {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
+}
+.closed-name .tag {
+  order: 1;
 }
 .closed-name h1 {
+  flex: 1 1 auto;
   font-size: 1.15rem;
   overflow-wrap: anywhere;
 }
@@ -622,6 +1106,135 @@ input.short {
   }
 }
 
+/* A tablet or a computer: the poster runs the full width, the dishes become
+   cards, and the bill stays in view beside them. */
+@media (min-width: 760px) {
+  .customer {
+    max-width: 640px;
+  }
+  /* The cart and the history: one sheet lying on the page. */
+  .customer:not(.home) {
+    padding-top: 24px;
+  }
+  .customer:not(.home) > .sign {
+    border-radius: 14px 14px 0 0;
+  }
+  .customer:not(.home) > .sheet-paper {
+    padding: 24px;
+    border-radius: 0 0 14px 14px;
+  }
+  .customer.home {
+    --side: max(28px, calc((100vw - 1120px) / 2)); /* vw: a % would mean something else in each child */
+    max-width: none;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+  .home.with-bills {
+    grid-template-columns: minmax(0, 1fr) calc(min(360px, 42vw) + var(--side));
+  }
+  .home > header,
+  .home > .notice {
+    grid-column: 1 / -1;
+    padding-inline: var(--side);
+  }
+  .home > .bills {
+    grid-area: 3 / 2;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    max-height: calc(100dvh - 84px); /* clear of the dock */
+    overflow-y: auto;
+    padding: 24px var(--side) 24px 0;
+  }
+  .home > .sheet-paper {
+    grid-area: 3 / 1;
+    padding: 24px var(--side);
+    background: none;
+  }
+  .with-bills > .sheet-paper {
+    padding-right: 24px;
+  }
+  .home .menu {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+    gap: 14px;
+    margin: 14px 0 0;
+  }
+  .home .menu li {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--paper);
+    overflow: hidden;
+  }
+  .home .menu button {
+    height: 100%;
+    padding: 12px 16px 12px 12px;
+  }
+  .home .menu button:focus-visible {
+    outline-offset: -4px;
+  }
+  .menu .thumb {
+    width: 96px;
+    height: 96px;
+  }
+
+  .front:not(.small) {
+    min-height: 250px;
+  }
+  .front-state {
+    max-width: 70%;
+    margin-top: 34px;
+    font-size: 3.25rem;
+  }
+  .front-state + p {
+    min-height: 0;
+    font-size: 1.15rem;
+  }
+  .open-art {
+    right: calc(var(--side) + 24px);
+    width: 140px;
+  }
+  .closed {
+    position: relative;
+    min-height: 270px;
+    padding-bottom: 24px;
+  }
+  .closed-art {
+    position: absolute;
+    right: calc(var(--side) + 24px);
+    bottom: 0;
+  }
+  .closed-name {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* No longer a bar across the screen, but a button that floats over the dishes. */
+  .dock {
+    bottom: 16px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 10px;
+    box-shadow: 0 8px 28px rgb(27 37 41 / 22%);
+  }
+}
+/* A phone on its side: the queue number matters more than the drawing. */
+@media (max-height: 480px) {
+  .scene {
+    display: none;
+  }
+}
+@media (hover: hover) {
+  .menu button:not(:disabled):hover {
+    background: #f8fafb;
+  }
+  .menu button:not(:disabled):hover .add:not(.has) {
+    background: var(--navy);
+    color: #fff;
+  }
+}
+
 /* ---------- shop: read from an arm's length, tapped with wet hands ---------- */
 
 .shop {
@@ -633,39 +1246,96 @@ input.short {
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 20px;
-  padding: 0 20px;
+  gap: 8px 28px;
+  padding: 10px 20px;
   background: var(--ink);
   color: #fff;
 }
 .bar :focus-visible {
   outline-color: #fff;
-  outline-offset: -4px;
+  outline-offset: 2px;
+}
+.now {
+  display: grid;
+  min-width: 6.5em; /* the tabs stay put when the text below the clock changes */
 }
 .time {
   font-size: 1.6rem;
   font-weight: 600;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
+}
+.link-state {
+  justify-self: start;
+  color: #b9c4c9;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.link-state.off {
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--amber);
+  color: var(--ink);
+  font-weight: 600;
 }
 .bar nav {
   display: flex;
   flex: 1;
+  gap: 4px;
 }
 .bar nav button {
-  min-height: 60px;
-  padding: 0 22px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 20px;
+  border-radius: 8px;
   font-size: 1.1rem;
   font-weight: 600;
-  border-block: 5px solid transparent;
+  white-space: nowrap;
 }
 .bar nav [aria-current] {
-  border-bottom-color: #fff;
+  background: #fff;
+  color: var(--ink);
 }
-.link-state.off {
-  padding: 4px 12px;
-  border-radius: 4px;
+.count {
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 13px;
   background: var(--amber);
   color: var(--ink);
+  font-size: 0.95rem;
+  line-height: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.account {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  white-space: nowrap;
+}
+.account span {
+  color: #b9c4c9;
+}
+.icon {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.account button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border: 1px solid #72828a;
+  border-radius: 8px;
   font-weight: 600;
 }
 
@@ -688,6 +1358,32 @@ input.short {
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: 10px;
+}
+.who {
+  display: block;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.claim {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--amber);
+  font-weight: 600;
+}
+.expired {
+  margin: 0 20px 28px;
+  padding: 4px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.expired summary {
+  padding: 10px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+.expired > p {
+  padding-bottom: 12px;
 }
 /* Changes to a dish are what the cook must not miss. */
 .ticket em {
@@ -796,7 +1492,7 @@ input.short {
   margin: 20px auto;
   padding: 0 20px;
 }
-.settings section,
+.settings > section,
 .removed {
   padding: 20px;
   background: var(--paper);
@@ -826,6 +1522,13 @@ input.short {
 }
 .try-sound {
   margin-top: 14px;
+}
+.backup-age {
+  margin-top: 10px;
+}
+.settings a.quiet {
+  color: inherit;
+  text-decoration: none;
 }
 .settings .notice {
   margin-top: 12px;
@@ -864,15 +1567,151 @@ input.short {
   font-weight: 600;
   cursor: pointer;
 }
-.chips {
+
+/* Sales: one hue, because every bar is the same thing, money. */
+.periods {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px 20px;
 }
-.chips button {
-  padding: 4px 14px;
+.segments {
+  display: flex;
+  border: 1px solid var(--ink-soft);
   border-radius: 8px;
-  background: var(--ground);
+  overflow: hidden;
+  background: var(--paper);
+}
+.segments button {
+  padding: 0 18px;
+  font-weight: 600;
+}
+.segments button + button {
+  border-left: 1px solid var(--line);
+}
+.segments [aria-pressed='true'] {
+  background: var(--navy);
+  color: #fff;
+}
+.segments :focus-visible {
+  outline-offset: -5px;
+}
+.segments [aria-pressed='true']:focus-visible {
+  outline-color: #fff;
+}
+.period-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.period-step strong {
+  min-width: 9.5em;
+  text-align: center;
+}
+.period-step .round {
+  background: var(--paper);
+}
+.settings > section.fading {
+  opacity: 0.5;
+}
+.earned {
+  font-size: 2.6rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.split-money {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 32px;
+  margin: 16px 0 0;
+}
+.split-money dt {
+  color: var(--ink-soft);
+}
+.split-money dd {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+.split-money + .soft {
+  margin-top: 14px;
+}
+.readout {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  margin: 8px 0 14px;
+}
+.readout strong {
+  font-size: 1.25rem;
+}
+.bars {
+  display: flex;
+  height: 180px;
+}
+.bars button {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.bars :focus-visible {
+  outline-offset: -2px;
+}
+.bar-track {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  border-bottom: 1px solid var(--ink-soft);
+}
+.bar-fill {
+  width: calc(100% - 2px);
+  max-width: 24px;
+  border-radius: 4px 4px 0 0;
+  background: #7f9bb3;
+}
+.bars [aria-pressed='true'] .bar-fill {
+  background: var(--navy);
+}
+.bar-label {
+  width: 100%;
+  height: 26px;
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+  line-height: 26px;
+  text-align: center;
+  white-space: nowrap;
+}
+.best {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.best li {
+  display: grid;
+  grid-template-columns: 1fr auto 6em;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding: 10px 0;
+}
+.best-name {
+  overflow-wrap: anywhere;
+}
+.best-money {
+  text-align: right;
+  color: var(--ink-soft);
+}
+.best-bar {
+  grid-column: 1 / -1;
+  height: 6px;
+  border-radius: 0 3px 3px 0;
+  background: var(--navy);
 }
 
 .login {
@@ -892,19 +1731,59 @@ input.short {
   margin-top: 18px;
 }
 
-@media (max-width: 760px) {
+/* A tablet held upright: the same one row, closer together. */
+@media (max-width: 960px) {
   .bar {
-    gap: 8px;
-    padding: 0 12px;
+    column-gap: 12px;
+  }
+  .now {
+    min-width: 0;
   }
   .bar nav button {
-    padding: 0 12px;
+    padding: 0 10px;
+  }
+  .account {
+    gap: 10px;
+  }
+}
+@media (max-width: 760px) {
+  /* Two rows: the tabs get the whole width below. */
+  .bar {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    column-gap: 8px;
+    padding: 8px 12px;
+  }
+  .now {
+    min-width: 0;
+  }
+  .account {
+    gap: 8px;
   }
   .time {
     font-size: 1.25rem;
   }
-  .link-state:not(.off) {
-    display: none;
+  .bar nav {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .bar nav button {
+    position: relative;
+    flex: 1;
+    flex-direction: column;
+    gap: 0;
+    padding: 5px 4px 3px;
+    font-size: 1rem;
+    line-height: 1.4;
+  }
+  .count {
+    position: absolute;
+    top: 3px;
+    left: calc(50% + 10px);
+    min-width: 22px;
+    padding: 0 6px;
+    font-size: 0.85rem;
+    line-height: 22px;
   }
   .fresh,
   .unpaid,
@@ -913,6 +1792,9 @@ input.short {
   }
   .slip {
     flex-wrap: wrap;
+  }
+  .slip .grow {
+    flex-basis: 60%; /* the buttons go below, not beside */
   }
   .slip .main {
     flex: 1;
@@ -943,7 +1825,7 @@ input.short {
     margin: 0;
     padding: 14px;
   }
-  .settings section {
+  .settings > section {
     padding: 16px;
   }
 }

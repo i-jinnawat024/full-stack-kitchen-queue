@@ -7,8 +7,7 @@ async function call(method, path, body) {
   cookie = [cookie, ...res.headers.getSetCookie().map((c) => c.split(';')[0])].filter(Boolean).join('; ')
   return res.status === 204 ? undefined : res.json()
 }
-await call('POST', '/api/shop/login', { pin: '1234' })
-await call('POST', '/api/shop/owner', { pin: '123456' })
+await call('POST', '/api/shop/login', { pin: '123456' }) // the owner's PIN
 if ((await call('GET', '/api/shop/menu')).items.length === 0) {
   for (const [name, baht, daily_limit, options] of [
     ['กะเพราหมูกรอบ', 60, null, ['ไม่เผ็ด', 'เผ็ดน้อย', 'เผ็ดมาก']],

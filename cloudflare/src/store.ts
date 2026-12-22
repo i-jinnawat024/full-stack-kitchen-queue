@@ -4,10 +4,10 @@
 // method: 50 customers racing for the last 10 plates simply take turns.
 // tx() adds "all or nothing" when a rule refuses half way through.
 import {
-  ACTIVE, canTransition, checkCart, checkOptions, customerMayCancel, dateOf, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
-  normalizeMenu, notFound, notificationFor, outOfHours, paused, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
-  tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
-  type Actor, type CartLine, type MenuInput, type PaymentMethod, type Settings, type Status,
+  ACTIVE, addDays, canTransition, checkCart, checkOptions, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
+  normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut,
+  tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
+  type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
 
 // Append only: each entry runs once per database, in order. Never edit one that has been deployed.
@@ -94,12 +94,33 @@ const MIGRATIONS = [
   -- Wrong PIN guesses left per client address (see takeGuess).
   CREATE TABLE pin_fails (key TEXT PRIMARY KEY, tokens REAL NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
   `,
+  `
+  -- A new photo gets a new id, so phones may keep each one forever. No photo: menu_items.photo is NULL.
+  CREATE TABLE menu_photos (id TEXT PRIMARY KEY, data BLOB NOT NULL);
+  ALTER TABLE menu_items ADD COLUMN photo TEXT REFERENCES menu_photos (id);
+  `,
+  `
+  -- The customer's LINE name when they ordered. '' for older orders.
+  ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT '';
+  `,
+  `
+  -- When the customer said "I have paid": from then on the order waits for the shop, not for a deadline.
+  ALTER TABLE orders ADD COLUMN claimed_at INTEGER;
+  -- When the shop last looked for that money and did not find it.
+  ALTER TABLE orders ADD COLUMN denied_at INTEGER;
+  `,
+  `
+  ALTER TABLE shop_settings ADD COLUMN backup_at INTEGER; -- when the owner last took a complete backup
+  -- While a backup is being put back: the time that backup was made. The shop stays closed until it is done.
+  ALTER TABLE shop_settings ADD COLUMN restoring INTEGER;
+  `,
 ]
 
 export interface OrderRow {
   id: string
   order_no: string
   line_user_id: string
+  customer_name: string
   status: Status
   total_satang: number
   note: string
@@ -107,6 +128,8 @@ export interface OrderRow {
   payment_method: PaymentMethod
   pay_by: number | null
   paid_at: number | null
+  claimed_at: number | null
+  denied_at: number | null
   seen_at: number | null
   created_at: number
   updated_at: number
@@ -120,6 +143,17 @@ export interface OrderItem {
   options: string[]
 }
 export type Order = OrderRow & { items: OrderItem[] }
+export const HISTORY_PAGE = 20
+const BACKUP_PAGE = 200 // orders per line of a backup
+type Row = Record<string, SqlStorageValue>
+/** One line of a backup file. "backup" comes first and "end" last, so a file that was cut off shows. */
+type BackupLine =
+  | { kind: 'backup'; version: number; at: number }
+  | { kind: 'photo'; id: string; data: string } // base64
+  | { kind: 'menu'; menu_items: Row[]; menu_daily_sales: Row[]; daily_counters: Row[] }
+  | { kind: 'orders'; orders: { order: Row; items: Row[]; events: Row[] }[] }
+  | { kind: 'end'; orders: number; settings: Settings }
+const REVIVE_MS = 24 * 3_600_000 // how long the shop can bring back an expired order
 export type MyOrder = Order & { ahead: number } // orders in front of it
 
 export interface MenuItem {
@@ -132,17 +166,34 @@ export interface MenuItem {
   remaining: number | null // null = unlimited
   options: string[]
   sort_order: number
+  photo: string | null // its id, for GET /api/photos/{id}
   deleted?: true
 }
 
 export interface CreateInput {
   userId: string
+  userName?: string
   key: string // the same key again returns the first order (double tap, retry after a timeout)
   lines: CartLine[]
   note: string
   payment: PaymentMethod
   payWithinMs: number
   expectedTotal?: number // satang the customer saw; refused if it differs
+}
+
+export interface Tally {
+  orders: number
+  satang: number
+}
+export interface Sales extends Range, Tally {
+  period: Period
+  today: string // the shop's day right now
+  cash_satang: number
+  promptpay_satang: number
+  waiting: Tally // cash orders not handed over yet: not counted above
+  previous: Range & Tally // all of the period before
+  slots: (Tally & { slot: string })[] // hours ("9") of a day, otherwise days; no gaps
+  dishes: { menu_item_id: number; name: string; qty: number; satang: number }[] // best seller first
 }
 
 export interface Notification {
@@ -152,10 +203,14 @@ export interface Notification {
   attempts: number
 }
 
-const ORDER_COLUMNS = `id, order_no, line_user_id, status, total_satang, note, idempotency_key, payment_method,
-  pay_by, paid_at, seen_at, created_at, updated_at,
+const ORDER_COLUMNS = `id, order_no, line_user_id, customer_name, status, total_satang, note, idempotency_key, payment_method,
+  pay_by, paid_at, claimed_at, denied_at, seen_at, created_at, updated_at,
   (SELECT n.status FROM notifications n WHERE n.order_id = orders.id AND n.about = 'READY'
    ORDER BY n.created_at DESC LIMIT 1) AS ready_notice`
+// Money the shop has: cash changes hands with the food, a transfer when the shop has seen it.
+// A cancelled order is not income, even if it was paid: the shop gives that back.
+const EARNED = `(status = 'PICKED_UP' OR (paid_at IS NOT NULL AND status IN ('PREPARING', 'READY')))`
+const line = (l: BackupLine) => `${JSON.stringify(l)}\n`
 const marks = (list: unknown[]) => list.map(() => '?').join(',')
 
 export class Store {
@@ -248,10 +303,10 @@ export class Store {
     const id = crypto.randomUUID()
     const status: Status = promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED'
     this.run(
-      `INSERT INTO orders (id, order_no, sale_date, line_user_id, status, total_satang, note, idempotency_key,
+      `INSERT INTO orders (id, order_no, sale_date, line_user_id, customer_name, status, total_satang, note, idempotency_key,
                            payment_method, pay_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id, String(last_no).padStart(3, '0'), date, input.userId, status, total, input.note, input.key,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, String(last_no).padStart(3, '0'), date, input.userId, customerName(input.userName ?? ''), status, total, input.note, input.key,
       input.payment, promptPay ? now + input.payWithinMs : null, now, now)
     items.forEach((it, i) =>
       this.run(
@@ -270,29 +325,33 @@ export class Store {
   /** Moves an order to a new status, with its stock release and LINE message, if this actor may do that. */
   transition(id: string, to: Status, actor: Actor): Order {
     this.tx(() => {
-      const [o] = this.rows<OrderRow & { sale_date: string }>(
-        `SELECT ${ORDER_COLUMNS}, sale_date FROM orders WHERE id = ?`, id)
+      const [o] = this.orders('WHERE id = ?', id)
       if (!o) throw notFound()
       if (actor.kind === 'customer') {
         if (actor.userId !== o.line_user_id) throw notFound() // do not reveal that someone else's order exists
         if (to !== 'CANCELLED' || !customerMayCancel(o.status)) throw invalidTransition()
+        if (o.claimed_at !== null) throw claimed() // the shop may be holding their money
       }
       if (!canTransition(o.status, to)) throw invalidTransition()
 
       const now = this.now()
-      const paid = o.status === 'PENDING_PAYMENT' && to === 'PREPARING' // the shop saw the money
+      const revived = o.status === 'EXPIRED'
+      if (revived && o.created_at < now - REVIVE_MS) throw invalidTransition()
+      const paid = (o.status === 'PENDING_PAYMENT' || revived) && to === 'PREPARING' // the shop saw the money
       const seen = actor.kind === 'shop' // a shop that acts on an order has clearly seen it
       this.run(
         `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
            paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
         to, now, paid ? now : null, seen ? now : null, id)
       this.logEvent(id, o.status, to, actor.kind)
-      if (releasesStock(to)) {
+      // An order that comes back takes its dishes again, even past the limit: they are paid for.
+      if (releasesStock(to) || revived) {
         this.run(
-          `UPDATE menu_daily_sales SET sold = MAX(sold - x.qty, 0)
+          `UPDATE menu_daily_sales SET sold = MAX(sold + ? * x.qty, 0)
            FROM (SELECT menu_item_id AS item, SUM(qty) AS qty FROM order_items WHERE order_id = ? GROUP BY 1) AS x
-           WHERE menu_item_id = x.item AND sale_date = ?`, id, o.sale_date)
+           WHERE menu_item_id = x.item AND sale_date = (SELECT sale_date FROM orders WHERE id = ?)`, revived ? 1 : -1, id, id)
       }
+      if (revived) this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'EXPIRED' AND status = 'PENDING'`, id)
       if (o.status === 'READY') { // taken back, or already at the counter
         this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND status = 'PENDING'`, id)
       }
@@ -300,6 +359,36 @@ export class Store {
       if (msg) this.notify(o.line_user_id, msg, { id, about: to }, to === 'READY' ? READY_DELAY_MS : 0)
     })
     return this.getOrder(id)
+  }
+
+  /**
+   * The customer says the transfer is made. The order no longer expires, and it
+   * counts as unseen again: the kitchen rings, and the owner is told if nobody looks.
+   */
+  claimPaid(id: string, userId: string): Order {
+    const o = this.getOrder(id)
+    if (o.line_user_id !== userId) throw notFound()
+    if (o.claimed_at !== null || o.paid_at !== null) return o // tapped twice, or the shop was faster
+    if (o.status !== 'PENDING_PAYMENT') throw tooLateToClaim()
+    this.run('UPDATE orders SET claimed_at = ?, updated_at = ?, pay_by = NULL, seen_at = NULL, shop_alerted_at = NULL WHERE id = ?',
+      this.now(), this.now(), id)
+    return this.getOrder(id)
+  }
+  /** The shop finds no such money. The customer hears so and gets the full time again, to pay or to send the slip. */
+  denyPaid(id: string, payWithinMs: number): Order {
+    this.tx(() => {
+      const o = this.getOrder(id)
+      if (o.status !== 'PENDING_PAYMENT' || o.claimed_at === null) throw invalidTransition()
+      const now = this.now()
+      this.run('UPDATE orders SET claimed_at = NULL, denied_at = ?, updated_at = ?, seen_at = ?, pay_by = ? WHERE id = ?',
+        now, now, now, now + payWithinMs, id)
+      this.notify(o.line_user_id, moneyNotFound(o.order_no, Math.round(payWithinMs / 60_000)), { id, about: 'DENIED' })
+    })
+    return this.getOrder(id)
+  }
+  /** Orders that ran out of time but can still be brought back, latest first. */
+  expiredOrders(): Order[] {
+    return this.orders(`WHERE status = 'EXPIRED' AND created_at >= ? ORDER BY created_at DESC LIMIT 50`, this.now() - REVIVE_MS)
   }
 
   /** The shop acknowledged an order. Repeating it keeps the first time. */
@@ -316,6 +405,15 @@ export class Store {
   ordersOf(userId: string): MyOrder[] {
     return this.orders('WHERE line_user_id = ? ORDER BY created_at DESC, order_no DESC LIMIT 10', userId)
       .map((o) => ({ ...o, ahead: ['CONFIRMED', 'PREPARING'].includes(o.status) ? this.queue(o.created_at) : 0 }))
+  }
+  /** The customer's orders that are over, newest first, a page at a time: those older than the order `before`. */
+  historyOf(userId: string, before?: string): { orders: Order[]; more: boolean } {
+    const orders = this.orders(
+      `WHERE line_user_id = ? AND status IN ('PICKED_UP', 'CANCELLED', 'EXPIRED')
+       ${before ? 'AND (created_at, order_no) < (SELECT created_at, order_no FROM orders WHERE id = ? AND line_user_id = ?)' : ''}
+       ORDER BY created_at DESC, order_no DESC LIMIT ?`,
+      userId, ...(before ? [before, userId] : []), HISTORY_PAGE + 1)
+    return { orders: orders.slice(0, HISTORY_PAGE), more: orders.length > HISTORY_PAGE }
   }
   /** Orders the kitchen still has to finish, or only those placed before a moment. */
   private queue(before = Number.MAX_SAFE_INTEGER): number {
@@ -336,6 +434,50 @@ export class Store {
     }))
   }
 
+  // ---- sales ----
+
+  /** What the shop earned in the day, week or month around a date (default: today). */
+  sales(period: Period, date?: string): Sales {
+    const today = dateOf(this.now())
+    const { from, to } = periodOf(period, date ?? today)
+    const tally = (r: Range, where: string) => this.rows<Tally>(
+      `SELECT COUNT(*) AS orders, COALESCE(SUM(total_satang), 0) AS satang FROM orders
+       WHERE sale_date BETWEEN ? AND ? AND ${where}`, r.from, r.to)[0]
+
+    const total = tally({ from, to }, EARNED)
+    const before = periodOf(period, addDays(from, -1))
+    const cash = tally({ from, to }, `${EARNED} AND payment_method = 'cash'`).satang
+    return {
+      period, from, to, today, ...total,
+      cash_satang: cash,
+      promptpay_satang: total.satang - cash,
+      waiting: tally({ from, to }, `payment_method = 'cash' AND status IN ('CONFIRMED', 'PREPARING', 'READY')`),
+      previous: { ...before, ...tally(before, EARNED) },
+      slots: this.salesSlots(period, { from, to }),
+      dishes: this.rows(
+        `SELECT i.menu_item_id, m.name, SUM(i.qty) AS qty, SUM(i.qty * i.price_satang) AS satang
+         FROM orders JOIN order_items i ON i.order_id = orders.id JOIN menu_items m ON m.id = i.menu_item_id
+         WHERE sale_date BETWEEN ? AND ? AND ${EARNED}
+         GROUP BY i.menu_item_id ORDER BY qty DESC, satang DESC, m.name`, from, to),
+    }
+  }
+
+  private salesSlots(period: Period, { from, to }: Range): Sales['slots'] {
+    const found = new Map(this.rows<Tally & { slot: string }>(
+      `SELECT CAST(${period === 'day' ? hourSql('created_at') : 'sale_date'} AS TEXT) AS slot,
+              COUNT(*) AS orders, SUM(total_satang) AS satang
+       FROM orders WHERE sale_date BETWEEN ? AND ? AND ${EARNED} GROUP BY 1`, from, to).map((s) => [s.slot, s]))
+    const all: string[] = []
+    if (period === 'day') {
+      for (let h = 5; h < 29; h++) all.push(String(h % 24)) // in the order of a shop day, which turns over at 5
+      while (all.length && !found.has(all[0])) all.shift()
+      while (all.length && !found.has(all[all.length - 1])) all.pop()
+    } else {
+      for (let d = from; d <= to; d = addDays(d, 1)) all.push(d)
+    }
+    return all.map((slot) => found.get(slot) ?? { slot, orders: 0, satang: 0 })
+  }
+
   // ---- settings ----
 
   settings(): Settings {
@@ -345,6 +487,7 @@ export class Store {
   }
 
   updateSettings(patch: Partial<Settings>): Settings {
+    if (this.restoringFrom() !== null) throw restoring()
     const s = { ...this.settings(), ...patch }
     if ([s.open_minute, s.close_minute].some((m) => m < 0 || m >= 24 * 60)) throw invalid('เวลาเปิดปิดไม่ถูกต้อง')
     this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?',
@@ -362,7 +505,7 @@ export class Store {
 
   private menuRows(where: string, ...args: SqlStorageValue[]): MenuItem[] {
     interface Row {
-      id: number; name: string; price_satang: number; is_available: number; daily_limit: number | null; options: string; sort_order: number; sold: number; deleted_at: number | null
+      id: number; name: string; price_satang: number; is_available: number; daily_limit: number | null; options: string; sort_order: number; photo: string | null; sold: number; deleted_at: number | null
     }
     return this.rows<Row>(
       `SELECT m.*, COALESCE(d.sold, 0) AS sold FROM menu_items m
@@ -372,7 +515,7 @@ export class Store {
       id: r.id, name: r.name, price_satang: r.price_satang, is_available: r.is_available === 1,
       daily_limit: r.daily_limit, sold_today: r.sold,
       remaining: r.daily_limit === null ? null : Math.max(r.daily_limit - r.sold, 0),
-      options: JSON.parse(r.options) as string[], sort_order: r.sort_order,
+      options: JSON.parse(r.options) as string[], sort_order: r.sort_order, photo: r.photo,
       ...(r.deleted_at !== null && { deleted: true as const }),
     }))
   }
@@ -426,8 +569,139 @@ export class Store {
     return this.menuItem(id)
   }
 
+  /** Replaces the dish's photo, or takes it away when data is null. */
+  setPhoto(id: number, data: ArrayBuffer | null): MenuItem {
+    const old = this.liveMenuItem(id).photo
+    this.tx(() => {
+      const photo = data && crypto.randomUUID()
+      if (photo) this.run('INSERT INTO menu_photos (id, data) VALUES (?, ?)', photo, data)
+      this.run('UPDATE menu_items SET photo = ? WHERE id = ?', photo, id)
+      if (old) this.run('DELETE FROM menu_photos WHERE id = ?', old)
+    })
+    return this.menuItem(id)
+  }
+  photo(id: string): ArrayBuffer {
+    const [p] = this.rows<{ data: ArrayBuffer }>('SELECT data FROM menu_photos WHERE id = ?', id)
+    if (!p) throw notFound()
+    return p.data
+  }
+
   reorderMenu(ids: number[]) {
     this.tx(() => ids.forEach((id, i) => this.run('UPDATE menu_items SET sort_order = ? WHERE id = ?', i + 1, id)))
+  }
+
+  // ---- backup ----
+  // Everything but LINE messages, webhook events and PIN guesses: old messages must not be sent again.
+
+  /** What the backup starts with, and what to ask for next. Orders placed from now on are left out of it. */
+  backupStart(): { header: string; menu: string; photos: string[]; until: number } {
+    const items = this.rows<Row>('SELECT * FROM menu_items')
+    return {
+      header: line({ kind: 'backup', version: MIGRATIONS.length, at: this.now() }),
+      menu: line({
+        kind: 'menu', menu_items: items,
+        menu_daily_sales: this.rows('SELECT * FROM menu_daily_sales'),
+        daily_counters: this.rows('SELECT * FROM daily_counters'),
+      }),
+      photos: items.map((m) => m.photo as string | null).filter((p) => p !== null),
+      until: this.rows<{ n: number }>('SELECT COALESCE(MAX(rowid), 0) AS n FROM orders')[0].n,
+    }
+  }
+  backupPhoto(id: string): string {
+    return line({ kind: 'photo', id, data: Buffer.from(this.photo(id)).toString('base64') })
+  }
+  /** The next orders after row `after`; an empty text when there are none left. */
+  backupOrders(after: number, until: number): { text: string; count: number; last: number } {
+    const page = this.rows<Row & { rowid: number }>(
+      'SELECT rowid, * FROM orders WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?', after, until, BACKUP_PAGE)
+    if (page.length === 0) return { text: '', count: 0, last: after }
+    const orders = page.map(({ rowid: _, ...order }) => ({
+      order: order as Row,
+      items: this.rows<Row>('SELECT * FROM order_items WHERE order_id = ?', order.id),
+      events: this.rows<Row>('SELECT * FROM order_events WHERE order_id = ?', order.id),
+    }))
+    return { text: line({ kind: 'orders', orders }), count: page.length, last: page[page.length - 1].rowid }
+  }
+  /** The last line. Asked for only when all the others went out, so this backup counts as taken. */
+  backupEnd(orders: number): string {
+    this.run('UPDATE shop_settings SET backup_at = ?', this.now())
+    return line({ kind: 'end', orders, settings: this.settings() })
+  }
+  backupAt(): number | null {
+    return this.rows<{ t: number | null }>('SELECT backup_at AS t FROM shop_settings')[0].t
+  }
+  private restoringFrom(): number | null {
+    return this.rows<{ t: number | null }>('SELECT restoring AS t FROM shop_settings')[0].t
+  }
+
+  /**
+   * Closes the shop to put a backup back, line by line. With `replace` everything here is deleted first;
+   * without it, a shop that has anything refuses. The same backup again goes on where it stopped.
+   */
+  restoreStart(version: number, at: number, replace: boolean): { resumed: boolean } {
+    if (version > MIGRATIONS.length) throw invalid('ไฟล์สำรองมาจากระบบรุ่นใหม่กว่า deploy รุ่นล่าสุดก่อนแล้วกู้อีกครั้ง')
+    if (this.restoringFrom() === at) return { resumed: true }
+    this.tx(() => {
+      const [{ n }] = this.rows<{ n: number }>('SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM menu_items) AS n')
+      if (n > 0 && !replace) throw notEmpty()
+      for (const t of ['order_events', 'order_items', 'notifications', 'orders', 'menu_daily_sales', 'daily_counters', 'menu_items', 'menu_photos']) {
+        this.run(`DELETE FROM ${t}`)
+      }
+      this.run('UPDATE shop_settings SET accepting_orders = 0, restoring = ?', at)
+    })
+    return { resumed: false }
+  }
+  /** Puts one line of a backup back. Lines already here change nothing. The last one opens the shop again. */
+  restoreLine(text: string) {
+    if (this.restoringFrom() === null) throw invalid('ยังไม่ได้เริ่มกู้คืน')
+    let l: BackupLine
+    try {
+      l = JSON.parse(text)
+    } catch {
+      throw invalid('ไฟล์สำรองเสียหาย')
+    }
+    this.tx(() => {
+      switch (l.kind) {
+        case 'photo':
+          this.run('INSERT INTO menu_photos (id, data) VALUES (?, ?) ON CONFLICT DO NOTHING', l.id, new Uint8Array(Buffer.from(l.data, 'base64')).buffer)
+          break
+        case 'menu':
+          this.putBack('menu_items', l.menu_items)
+          this.putBack('menu_daily_sales', l.menu_daily_sales)
+          this.putBack('daily_counters', l.daily_counters)
+          break
+        case 'orders': {
+          // Nobody gets a LINE message now about something that happened back then.
+          const now = this.now()
+          this.putBack('orders', l.orders.map(({ order: o }) => ({
+            ...o,
+            ...(o.status === 'PENDING_PAYMENT' && o.pay_by !== null && Number(o.pay_by) <= now && { status: 'EXPIRED', pay_by: null }),
+            shop_alerted_at: o.shop_alerted_at ?? now,
+          })))
+          this.putBack('order_items', l.orders.flatMap((o) => o.items))
+          this.putBack('order_events', l.orders.flatMap((o) => o.events))
+          break
+        }
+        case 'end': {
+          const [{ n }] = this.rows<{ n: number }>('SELECT COUNT(*) AS n FROM orders')
+          if (n !== l.orders) throw invalid(`กู้ออเดอร์ได้ ${n} จาก ${l.orders} รายการ ยังไม่ครบ`)
+          this.run('UPDATE shop_settings SET restoring = NULL')
+          this.updateSettings(l.settings)
+          break
+        }
+        default:
+          throw invalid('ไฟล์สำรองเสียหาย')
+      }
+    })
+  }
+  private putBack(table: string, rows: Row[]) {
+    const known = new Set(this.rows<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name))
+    for (const row of rows) {
+      const cols = Object.keys(row)
+      // Column names go into the SQL, so only this table's own. One that an older backup lacks gets its default.
+      if (!cols.every((c) => known.has(c))) throw invalid('ไฟล์สำรองเสียหาย')
+      this.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${marks(cols)}) ON CONFLICT DO NOTHING`, ...Object.values(row))
+    }
   }
 
   // ---- background work ----
@@ -443,9 +717,9 @@ export class Store {
   alertUnseen(afterMs: number, owners: string[]): number {
     if (owners.length === 0) return 0
     return this.tx(() => {
-      const missed = this.rows<{ id: string; order_no: string; created_at: number }>(
-        `SELECT id, order_no, created_at FROM orders
-         WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED') AND created_at <= ?
+      const missed = this.rows<{ id: string; order_no: string; created_at: number; claimed_at: number | null }>(
+        `SELECT id, order_no, created_at, claimed_at FROM orders
+         WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED') AND COALESCE(claimed_at, created_at) <= ?
          ORDER BY created_at`, this.now() - afterMs)
       if (missed.length === 0) return 0
       for (const o of missed) this.run('UPDATE orders SET shop_alerted_at = ? WHERE id = ?', this.now(), o.id)
@@ -455,7 +729,7 @@ export class Store {
     })
   }
 
-  private notify(userId: string, message: string, order?: { id: string; about: Status }, delayMs = 0) {
+  private notify(userId: string, message: string, order?: { id: string; about: Status | 'DENIED' }, delayMs = 0) {
     this.run(
       `INSERT INTO notifications (id, order_id, about, line_user_id, message, next_attempt_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -484,7 +758,7 @@ export class Store {
   nextDue(alertAfterMs: number, alerts: boolean): number | null {
     const min = (sql: string) => this.rows<{ t: number | null }>(sql)[0].t
     const unseen = alerts
-      ? min(`SELECT MIN(created_at) AS t FROM orders
+      ? min(`SELECT MIN(COALESCE(claimed_at, created_at)) AS t FROM orders
              WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED')`)
       : null
     const due = [

@@ -33,6 +33,10 @@ if (secrets.PROMPTPAY_ID?.replace(/[- ]/g, '') === '0812345678') die('PROMPTPAY_
 const { problems } = loadConfig(forWorker)
 if (problems.length) die(`fix these in cloudflare/secrets.env; nothing was changed:\n  ${problems.join('\n  ')}`)
 
+if (secrets.OWNER_PIN.trim().length < 8) {
+  console.warn('\nWARNING: OWNER_PIN is short. It opens the kitchen screen and the menu from anywhere; use 8 characters or more.\n')
+}
+
 run('npx', ['tsc', '--noEmit'])
 run('npx', ['vitest', 'run'])
 run('npm', ['run', 'build'], {

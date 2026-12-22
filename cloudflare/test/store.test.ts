@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { MAX_WAITING, type Actor, type Status } from '../src/domain'
 import type { Order, Store } from '../src/store'
+import { HISTORY_PAGE } from '../src/store'
 import { at, codeOf, dish, inShop, line, MINUTE, newOrder, newShop } from './helpers'
 
 beforeEach(newShop)
@@ -25,6 +26,15 @@ describe('ordering', () => {
       expect(place(s, 'UA', 'a-4', [line(id, 1)]).order_no).toBe('002') // refused orders use no number
     }))
 
+  it('keeps the LINE name for the kitchen, as one short clean line', () =>
+    inShop((s) => {
+      const id = dish(s)
+      const named = (key: string, userName?: string) => place(s, `U${key}`, key, [line(id, 1)], { userName }).customer_name
+      expect(named('1', ' Nok\n 🍜 ')).toBe('Nok 🍜')
+      expect(named('2', '\u202egnp.exe\u200b')).toBe('gnp.exe')
+      expect(named('3', '🍜'.repeat(60))).toBe('🍜'.repeat(40))
+      expect(named('4')).toBe('')
+    }))
   it('keeps nothing of a refused order', () =>
     inShop((s, _, state) => {
       const plenty = dish(s, { daily_limit: 50 })
@@ -142,6 +152,25 @@ describe('status changes', () => {
       shop.clock = () => at(12)
       expect(s.takeNotifications(10)).toEqual([])
     }))
+  it('page through what is over, newest first, and only for whose it is', () =>
+    inShop((s, shop) => {
+      const id = dish(s)
+      const ids = Array.from({ length: HISTORY_PAGE + 2 }, (_, i) => {
+        shop.clock = () => at(11, Math.floor(i / 2)) // two at the same moment
+        const o = place(s, 'U1', `k${i}`, [line(id, 1)])
+        s.transition(o.id, 'CANCELLED', SHOP)
+        return o.id
+      }).reverse()
+      place(s, 'U1', 'open', [line(id, 1)])
+      const other = place(s, 'U2', 'k', [line(id, 1)]).id
+      s.transition(other, 'CANCELLED', SHOP)
+
+      const first = s.historyOf('U1')
+      expect([first.orders.map((o) => o.id), first.more]).toEqual([ids.slice(0, HISTORY_PAGE), true])
+      const rest = s.historyOf('U1', ids[HISTORY_PAGE - 1])
+      expect([rest.orders.map((o) => o.id), rest.more]).toEqual([ids.slice(HISTORY_PAGE), false])
+      expect(s.historyOf('U1', other)).toEqual({ orders: [], more: false }) // someone else's order says nothing
+    }))
   it('show the queue in order of arrival, and customers their place in it', () =>
     inShop((s, shop) => {
       const id = dish(s)
@@ -222,7 +251,7 @@ describe('PromptPay', () => {
       const o = place(s, 'UA', 'a-1', [line(dish(s), 1)], pay)
       expect(codeOf(() => s.transition(o.id, 'PREPARING', customer('UA')))).toBe('invalid_transition')
       expect(s.transition(o.id, 'PREPARING', SHOP)).toMatchObject({ status: 'PREPARING', paid_at: at(11), pay_by: null })
-      expect(messages(state)).toHaveLength(1)
+      expect(messages(state)).toEqual([]) // the page says it; LINE is kept for "ready"
       expect(codeOf(() => s.transition(o.id, 'CANCELLED', customer('UA')))).toBe('invalid_transition')
       for (const to of ['READY', 'PICKED_UP'] as Status[]) s.transition(o.id, to, SHOP)
       expect(s.getOrder(o.id).paid_at).toBe(at(11))
@@ -239,8 +268,59 @@ describe('PromptPay', () => {
       expect(s.transition(o.id, 'EXPIRED', { kind: 'system' })).toMatchObject({ status: 'EXPIRED', pay_by: null })
       expect([sold(s, id), s.staleOrders().length]).toEqual([0, 0])
       expect(messages(state)).toHaveLength(1)
-      expect(codeOf(() => s.transition(o.id, 'PREPARING', SHOP))).toBe('invalid_transition') // too late to confirm
       place(s, 'UB', 'b-2', [line(id, 1)])
+    }))
+  it('waits for the shop, not the clock, once the customer says it is paid', () =>
+    inShop((s, shop, state) => {
+      const o = place(s, 'UA', 'a-1', [line(dish(s), 1)], pay)
+      s.markSeen(o.id)
+      expect(codeOf(() => s.claimPaid(o.id, 'UB'))).toBe('not_found')
+      shop.clock = () => at(11, 10)
+      expect(s.claimPaid(o.id, 'UA')).toMatchObject({ status: 'PENDING_PAYMENT', claimed_at: at(11, 10), pay_by: null, seen_at: null })
+      shop.clock = () => at(11, 12)
+      expect(s.claimPaid(o.id, 'UA').claimed_at).toBe(at(11, 10)) // a second tap changes nothing
+      expect(codeOf(() => s.transition(o.id, 'CANCELLED', customer('UA')))).toBe('claimed')
+
+      expect(s.nextDue(3 * MINUTE, true)).toBe(at(11, 13)) // the owner hears of it, counted from the claim
+      expect(s.alertUnseen(3 * MINUTE, ['O1'])).toBe(0)
+      shop.clock = () => at(15)
+      expect(s.staleOrders()).toEqual([])
+      expect(s.alertUnseen(3 * MINUTE, ['O1'])).toBe(1)
+      expect(messages(state)).toHaveLength(1)
+      expect(s.transition(o.id, 'PREPARING', SHOP)).toMatchObject({ paid_at: at(15), seen_at: at(15) })
+      expect(s.claimPaid(o.id, 'UA').status).toBe('PREPARING') // the shop was faster than the tap
+    }))
+  it('gives the customer the full time again when the shop finds no money', () =>
+    inShop((s, shop, state) => {
+      const o = place(s, 'UA', 'a-1', [line(dish(s), 1)], pay)
+      expect(codeOf(() => s.denyPaid(o.id, 15 * MINUTE))).toBe('invalid_transition') // nothing was claimed
+      s.claimPaid(o.id, 'UA')
+      shop.clock = () => at(12)
+      expect(s.denyPaid(o.id, 15 * MINUTE)).toMatchObject({ status: 'PENDING_PAYMENT', claimed_at: null, denied_at: at(12), pay_by: at(12, 15) })
+      expect(messages(state)).toHaveLength(1)
+      expect(s.claimPaid(o.id, 'UA')).toMatchObject({ claimed_at: at(12), seen_at: null })
+      s.denyPaid(o.id, 15 * MINUTE)
+      shop.clock = () => at(12, 15)
+      expect(s.staleOrders()).toEqual([o.id])
+    }))
+  it('can be brought back for a day after it expired', () =>
+    inShop((s, shop, state) => {
+      const id = dish(s, { daily_limit: 1 })
+      const o = place(s, 'UA', 'a-1', [line(id, 1)], pay)
+      s.transition(o.id, 'EXPIRED', { kind: 'system' })
+      expect(s.expiredOrders().map((x) => x.id)).toEqual([o.id])
+      expect(codeOf(() => s.claimPaid(o.id, 'UA'))).toBe('too_late')
+      place(s, 'UB', 'b-1', [line(id, 1)]) // somebody took the last one meanwhile
+      expect(s.transition(o.id, 'PREPARING', SHOP)).toMatchObject({ status: 'PREPARING', paid_at: at(11) })
+      expect([sold(s, id), s.expiredOrders()]).toEqual([2, []])
+      expect(messages(state)).toHaveLength(1) // "expired" had not gone out yet, so only the good news does
+      expect(s.sales('day').satang).toBe(6000)
+
+      const late = place(s, 'UC', 'c-1', [line(dish(s), 1)], pay)
+      s.transition(late.id, 'EXPIRED', { kind: 'system' })
+      shop.clock = () => at(35, 1)
+      expect(s.expiredOrders()).toEqual([])
+      expect(codeOf(() => s.transition(late.id, 'PREPARING', SHOP))).toBe('invalid_transition')
     }))
   it('allows two unpaid orders per customer', () =>
     inShop((s) => {
@@ -287,6 +367,59 @@ describe('the owner\'s menu', () => {
     }))
 })
 
+describe('sales', () => {
+  const finish = (s: Store, id: string) => {
+    for (const to of ['PREPARING', 'READY', 'PICKED_UP'] as Status[]) s.transition(id, to, SHOP)
+  }
+  const pay = { payment: 'promptpay' as const }
+
+  it('count money the shop has, and nothing else', () =>
+    inShop((s) => {
+      const rice = dish(s)
+      const tea = dish(s, { name: 'ชาเย็น', price_satang: 3500 })
+      finish(s, place(s, 'U1', 'k', [line(rice, 1), line(tea, 3)]).id) // 165
+      s.transition(place(s, 'U2', 'k', [line(rice, 1, ['ไม่เผ็ด'])], pay).id, 'PREPARING', SHOP) // 60, paid, still cooking
+      s.transition(place(s, 'U3', 'k', [line(rice, 2)]).id, 'PREPARING', SHOP) // cash, not handed over
+      place(s, 'U4', 'k', [line(rice, 1)], pay) // not paid
+      const refunded = place(s, 'U5', 'k', [line(rice, 1)], pay).id
+      s.transition(refunded, 'PREPARING', SHOP)
+      s.transition(refunded, 'CANCELLED', SHOP)
+
+      expect(s.sales('day')).toMatchObject({
+        orders: 2, satang: 22500, cash_satang: 16500, promptpay_satang: 6000,
+        waiting: { orders: 1, satang: 12000 },
+        dishes: [{ name: 'ชาเย็น', qty: 3, satang: 10500 }, { name: 'กะเพรา', qty: 2, satang: 12000 }],
+        slots: [{ slot: '11', orders: 2, satang: 22500 }],
+      })
+    }))
+  it('follow the shop\'s day, week and month', () =>
+    inShop((s, shop) => {
+      s.updateSettings({ open_minute: 0, close_minute: 0 })
+      const id = dish(s)
+      const sell = (key: string, ms: number) => {
+        shop.clock = () => ms
+        finish(s, place(s, 'UA', key, [line(id, 1)]).id)
+      }
+      const DAY = 24 * 60 * MINUTE
+      sell('nov', at(12) - 15 * DAY) // 30 November
+      sell('sun', at(12) - DAY) // the 14th
+      sell('noon', at(12))
+      sell('late', at(12) + 13 * 60 * MINUTE) // 1 at night: still the 15th
+      // 15 December 2036 is a Monday.
+      const day = s.sales('day')
+      expect(day).toMatchObject({ today: '2036-12-15', from: '2036-12-15', to: '2036-12-15', orders: 2, previous: { orders: 1 } })
+      expect(day.slots.map((x) => x.slot).join()).toBe('12,13,14,15,16,17,18,19,20,21,22,23,0,1')
+      const week = s.sales('week')
+      expect(week).toMatchObject({ from: '2036-12-15', to: '2036-12-21', orders: 2, previous: { from: '2036-12-08', orders: 1 } })
+      expect(week.slots.map((x) => x.orders)).toEqual([2, 0, 0, 0, 0, 0, 0])
+      const month = s.sales('month', '2036-12-31')
+      expect(month).toMatchObject({ from: '2036-12-01', to: '2036-12-31', orders: 3, previous: { from: '2036-11-01', to: '2036-11-30', orders: 1 } })
+      expect(month.slots).toHaveLength(31)
+      expect(s.sales('month', '2036-02-10').to).toBe('2036-02-29')
+      expect(s.sales('day', '2036-01-01')).toMatchObject({ orders: 0, satang: 0, slots: [], dishes: [] })
+    }))
+})
+
 it('counts wrong PINs per address: 5, then one every 12 seconds', () =>
   inShop((s, shop) => {
     const guess = (key: string) => s.takeGuess(key)
@@ -308,5 +441,5 @@ it('runs each migration once', () =>
     dish(s)
     s.migrate()
     expect(s.menuForShop()).toHaveLength(1)
-    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }])
+    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }])
   }))

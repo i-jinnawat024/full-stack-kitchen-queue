@@ -8,4 +8,6 @@ deploy/prod/.deploy-state
 .wrangler/
 cloudflare/node_modules/
 cloudflare/secrets.env
+cloudflare/backups/
+shop-backup-*.jsonl
 cloudflare/.dev.vars

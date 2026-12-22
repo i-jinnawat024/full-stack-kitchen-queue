@@ -1,10 +1,9 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
-// Kinds are part of the signature, so a shop session can never pass as an owner session.
+// The owner holds both. Kinds are part of the signature, so a shop session can never pass as an owner session.
 export type SessionKind = 'shop' | 'owner'
 
-export const SHOP_TTL = 12 * 3600 // seconds
-export const OWNER_TTL = 15 * 60 // the kitchen tablet is shared, so owner rights on it end soon by themselves
+export const SESSION_TTL = 12 * 3600 // seconds
 
 const mac = (secret: string, kind: SessionKind, exp: string) =>
   createHmac('sha256', secret).update(`${kind}:${exp}`).digest('hex')

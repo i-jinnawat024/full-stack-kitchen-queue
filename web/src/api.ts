@@ -16,6 +16,7 @@ export interface MenuItem {
   sold_today: number
   remaining: number | null
   options: string[]
+  photo: string | null // see photoUrl
   deleted?: boolean // removed by the owner; only the shop's list has these
 }
 
@@ -40,12 +41,15 @@ export type PaymentMethod = 'cash' | 'promptpay'
 export interface Order {
   id: string
   order_no: string
+  customer_name: string // in LINE; '' when not known
   status: Status
   total_satang: number
   note: string
   payment_method: PaymentMethod
   pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
   paid_at?: string
+  claimed_at?: string // the customer says the transfer is made; the shop has to look
+  denied_at?: string // the shop looked and found no money
   seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   idempotency_key?: string // customer only: the key of the cart it came from
@@ -62,6 +66,28 @@ export interface ShopStatus {
   accepting_orders: boolean // the shop's own switch
   open_minute: number
   close_minute: number // the same as open_minute: never closes
+}
+
+/** What the shop's own screens get. */
+export type ShopSettings = ShopStatus & { is_owner: boolean; backup_at?: string } // backup_at: only for the owner
+
+export type Period = 'day' | 'week' | 'month'
+export interface Tally {
+  orders: number
+  satang: number
+}
+/** Money the shop has: cash orders handed over and transfers it has seen, without cancelled ones. */
+export interface Sales extends Tally {
+  period: Period
+  from: string // shop days "2026-12-14", both included
+  to: string
+  today: string
+  cash_satang: number
+  promptpay_satang: number
+  waiting: Tally // cash orders not handed over yet, not counted
+  previous: Tally & { from: string; to: string }
+  slots: (Tally & { slot: string })[] // hours of a day ("9"), otherwise days
+  dishes: { menu_item_id: number; name: string; qty: number; satang: number }[] // best seller first
 }
 
 export interface CartLine {
@@ -102,14 +128,14 @@ async function request<T>(
   body?: unknown,
   extraHeaders: Record<string, string> = {},
 ): Promise<T> {
-  const headers = { 'Content-Type': 'application/json', ...(await authHeaders()), ...extraHeaders }
+  const headers = { 'Content-Type': body instanceof Blob ? body.type : 'application/json', ...(await authHeaders()), ...extraHeaders }
   const giveUp = new AbortController()
   const timer = setTimeout(() => giveUp.abort(new Error('ไม่ได้รับคำตอบจากร้าน ตรวจอินเทอร์เน็ตแล้วลองใหม่')), TIMEOUT_MS)
   try {
     const res = await fetch(path, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || body instanceof Blob ? body : JSON.stringify(body),
       credentials: 'same-origin',
       signal: giveUp.signal,
     })
@@ -153,30 +179,41 @@ export const api = {
       { items, note, payment_method: payment, expected_total_satang: expectedTotal },
       { 'Idempotency-Key': idempotencyKey },
     ),
+  /** Orders that are over, newest first. `before` is the last one already shown. */
+  myHistory: (before?: string) =>
+    request<{ orders: Order[]; more: boolean }>('GET', `/api/orders/history${before ? `?before=${before}` : ''}`),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
+  claimPaid: (id: string) => request<Order>('POST', `/api/orders/${id}/paid`),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
-  shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }),
+  shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }), // the PIN decides: staff or owner
+  shopLogout: () => request<void>('DELETE', '/api/shop/login'),
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
+  shopNotPaid: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/not-paid`),
+  shopExpired: () => request<{ orders: Order[] }>('GET', '/api/shop/orders/expired'),
   shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
-  shopSettings: () => request<ShopStatus>('GET', '/api/shop/settings'),
+  shopSettings: () => request<ShopSettings>('GET', '/api/shop/settings'),
   shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute'>>) =>
-    request<ShopStatus>('PATCH', '/api/shop/settings', patch),
+    request<ShopSettings>('PATCH', '/api/shop/settings', patch),
   shopMenu: () => request<{ items: MenuItem[]; is_owner: boolean }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
 
-  // These need the owner's PIN; without it they fail with code 'owner_required'.
-  ownerLogin: (pin: string) => request<void>('POST', '/api/shop/owner', { pin }),
-  ownerLogout: () => request<void>('DELETE', '/api/shop/owner'),
+  // Only for who logged in with the owner's PIN.
+  ownerSales: (period: Period, date: string) =>
+    request<Sales>('GET', `/api/shop/sales?period=${period}${date && `&date=${date}`}`),
   ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
   ownerUpdateMenu: (id: number, input: MenuInput) => request<MenuItem>('PUT', `/api/shop/menu/${id}`, input),
   ownerDeleteMenu: (id: number) => request<MenuItem>('DELETE', `/api/shop/menu/${id}`),
   ownerRestoreMenu: (id: number) => request<MenuItem>('POST', `/api/shop/menu/${id}/restore`),
+  ownerSetPhoto: (id: number, photo: Blob | null) =>
+    request<MenuItem>(photo ? 'PUT' : 'DELETE', `/api/shop/menu/${id}/photo`, photo ?? undefined),
   ownerReorderMenu: (ids: number[]) => request<void>('PUT', '/api/shop/menu-order', { ids }),
 }
+
+export const photoUrl = (photo: string) => `/api/photos/${photo}`
 
 export const baht = (satang: number) =>
   (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0 }) + ' ฿'
