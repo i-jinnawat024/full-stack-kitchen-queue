@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopSettings, type Status } from './api'
+import { CatNap, LittleWok } from './art'
 import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
 import SalesPage from './SalesPage'
@@ -18,6 +19,35 @@ const POLL_MS = 15_000
 const STALE_MS = 45_000
 // Waiting longer than this shows in red.
 const LONG_WAIT_MIN = 20
+
+const SLIDE_MS = 450
+const onBoard = () => [...document.querySelectorAll<HTMLElement>('[data-order]')]
+/**
+ * Slides each ticket from where it was to its new place, so the cook sees where it went.
+ * It is the real ticket that moves: its buttons work all the way. Call the result before showing a changed list.
+ */
+function useSlide(orders: Order[]) {
+  const before = useRef(new Map<string, DOMRect>())
+  useLayoutEffect(() => {
+    const from = before.current
+    before.current = new Map()
+    if (from.size === 0 || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    for (const el of onBoard()) {
+      const was = from.get(el.dataset.order!)
+      const is = el.getBoundingClientRect()
+      if (!was?.width || !is.width) continue // new, or in the half a phone does not show
+      const [x, y] = [was.x - is.x, was.y - is.y]
+      if (Math.hypot(x, y) < 8) continue // only swinging
+      el.animate(
+        [{ transform: `translate(${x}px, ${y}px)`, zIndex: 2 }, { transform: 'none', zIndex: 2 }],
+        { duration: SLIDE_MS, easing: 'cubic-bezier(0.3, 0.9, 0.3, 1)' },
+      )
+    }
+  }, [orders])
+  return useCallback(() => {
+    before.current = new Map(onBoard().map((el) => [el.dataset.order!, el.getBoundingClientRect()]))
+  }, [])
+}
 
 /** Nobody in the shop has reacted to it yet. */
 const isNew = (o: Order) => o.status === 'CONFIRMED' || (o.status === 'PENDING_PAYMENT' && !o.seen_at)
@@ -103,6 +133,7 @@ export default function ShopPage() {
   const [tab, setTab] = useState<(typeof TABS)[number][0]>('kitchen')
   const [side, setSide] = useState<'cook' | 'ready'>('cook') // phones show one half at a time
   const [orders, setOrders] = useState<Order[]>([])
+  const beforeSlide = useSlide(orders)
   const [shop, setShop] = useState<ShopSettings | null>(null)
   const [live, setLive] = useState(false)
   const [error, setError] = useState('')
@@ -124,6 +155,7 @@ export default function ShopPage() {
       // newest one would show nothing at all when answers take longer than the polling.
       if (seq < shownSeq.current) return
       shownSeq.current = seq
+      beforeSlide()
       setOrders(orders)
       setNow(Date.now()) // keep "minutes waiting" in step with the fresh list
       setLastSync(Date.now())
@@ -133,7 +165,7 @@ export default function ShopPage() {
       // Anything else (offline, server restarting) shows as the stale banner,
       // which also clears itself once a refresh works again.
     }
-  }, [])
+  }, [beforeSlide])
   const loadShop = useCallback(async () => {
     try {
       setShop(await api.shopSettings())
@@ -215,6 +247,7 @@ export default function ShopPage() {
     try {
       const updated = await action()
       shownSeq.current = ++loadSeq.current // a list requested before this change is out of date
+      beforeSlide()
       setOrders((list) => list.map((x) => (x.id === o.id ? updated : x)))
     } catch (e) {
       setError(errorText(e))
@@ -362,8 +395,11 @@ export default function ShopPage() {
         <>
           {fresh.length > 0 && (
             <section className="fresh" aria-live="assertive">
-              <h2>ออเดอร์ใหม่ {fresh.length} คิว</h2>
-              <div className="tickets">
+              <h2>
+                <Icon name="bell" />
+                ออเดอร์ใหม่ {fresh.length} คิว
+              </h2>
+              <div className="tickets rail">
                 {fresh.map((o) => (
                   <Ticket key={o.id} order={o} now={now} onCancel={askCancel}>
                     {o.status === 'CONFIRMED' ? (
@@ -401,7 +437,7 @@ export default function ShopPage() {
               {unpaid.map((o) => {
                 const left = Math.ceil((Date.parse(o.pay_by ?? '') - now) / 60_000)
                 return (
-                  <div key={o.id} className="slip">
+                  <div key={o.id} className="slip" data-order={o.id}>
                     <strong className="no">{o.order_no}</strong>
                     <span className="grow">
                       {o.customer_name && <span className="who">{o.customer_name}</span>}
@@ -422,15 +458,18 @@ export default function ShopPage() {
 
           <div className="halves">
             <button aria-pressed={side === 'cook'} onClick={() => setSide('cook')}>
-              ต้องทำ {cooking.length}
+              ต้องทำ <b key={cooking.length}>{cooking.length}</b>
             </button>
             <button aria-pressed={side === 'ready'} onClick={() => setSide('ready')}>
-              รอลูกค้ารับ {ready.length}
+              รอลูกค้ารับ <b key={ready.length}>{ready.length}</b>
             </button>
           </div>
           <div className={`board show-${side}`}>
             <section className="cook">
-              <h2>ต้องทำ {cooking.length} คิว</h2>
+              <h2>
+                ต้องทำ {cooking.length} คิว
+                {cooking.length > 0 && <LittleWok />}
+              </h2>
               {cooking.length > 1 && (
                 <ul className="portions" aria-label="รวมทุกคิว">
                   {[...portions].sort((a, b) => b[1] - a[1]).map(([name, qty]) => (
@@ -440,7 +479,12 @@ export default function ShopPage() {
                   ))}
                 </ul>
               )}
-              {cooking.length === 0 && <p className="empty">ยังไม่มีคิวที่ต้องทำ ออเดอร์ใหม่จะขึ้นที่นี่พร้อมเสียงเตือน</p>}
+              {cooking.length === 0 && (
+                <div className="idle">
+                  {fresh.length === 0 && <CatNap />}
+                  <p>ยังไม่มีคิวที่ต้องทำ ออเดอร์ใหม่จะขึ้นที่นี่พร้อมเสียงเตือน</p>
+                </div>
+              )}
               <div className="tickets">
                 {cooking.map((o) => (
                   <Ticket key={o.id} order={o} now={now} onCancel={askCancel}>
@@ -455,7 +499,7 @@ export default function ShopPage() {
               <h2>รอลูกค้ารับ {ready.length} คิว</h2>
               {ready.length === 0 && <p className="empty">กด “เสร็จแล้ว” ในบิล ลูกค้าจะได้ไลน์และคิวจะย้ายมาที่นี่</p>}
               {ready.map((o) => (
-                <article key={o.id} className="pickup">
+                <article key={o.id} className="pickup" data-order={o.id}>
                   <strong className="no">{o.order_no}</strong>
                   <div>
                     {o.customer_name && <span className="who">{o.customer_name}</span>}
@@ -536,7 +580,11 @@ function Ticket({ order: o, now, onCancel, children }: { order: Order; now: numb
   const waited = Math.max(0, Math.floor((now - Date.parse(o.created_at)) / 60_000))
   const pay = o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : o.paid_at ? 'จ่ายแล้ว' : 'ยังไม่จ่าย'
   return (
-    <article className={`ticket ${isNew(o) ? 'new' : ''}`}>
+    <article className={`ticket ${isNew(o) ? 'new' : ''}`} data-order={o.id}>
+      {/* Fills up while the customer waits, and turns red when it has been too long. */}
+      <span className={`wait ${waited >= LONG_WAIT_MIN ? 'over' : ''}`} aria-hidden="true">
+        <i style={{ transform: `scaleX(${Math.min(waited / LONG_WAIT_MIN, 1)})` }} />
+      </span>
       <header>
         <strong className="no">{o.order_no}</strong>
         <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{oldOrderDate(o, now) ? `ค้างจาก ${oldOrderDate(o, now)}` : waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>

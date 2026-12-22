@@ -1405,8 +1405,223 @@ input.short {
   font-size: 1.3rem;
   line-height: 1.4;
 }
+.ticket {
+  position: relative;
+}
+.wait {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 10px 10px 0 0;
+}
+.wait i {
+  display: block;
+  height: 100%;
+  background: #9aa7ad;
+  transform-origin: left;
+  transition: transform 1s;
+}
+.wait.over i {
+  background: var(--red);
+}
+/* New orders hang on the rail over the pass, and swing each time the bell rings. */
+.rail {
+  position: relative;
+  row-gap: 30px;
+  padding-top: 20px;
+}
+.rail::before {
+  content: '';
+  position: absolute;
+  inset: 0 -20px auto;
+  height: 9px;
+  background: linear-gradient(#b9c4c9, #7d8b92);
+}
 .ticket.new {
   border: 2px solid var(--amber-deep);
+  transform-origin: 50% -14px;
+  animation:
+    hang 0.7s cubic-bezier(0.3, 1.5, 0.6, 1) backwards,
+    swing 4s 0.7s ease-in-out infinite;
+}
+.ticket.new::before {
+  content: '';
+  position: absolute;
+  top: -18px;
+  left: 50%;
+  width: 34px;
+  height: 24px;
+  margin-left: -17px;
+  border-radius: 5px 5px 3px 3px;
+  background: var(--ink);
+}
+@keyframes hang {
+  from {
+    opacity: 0;
+    transform: translateY(-70px) rotate(-4deg);
+  }
+}
+@keyframes swing {
+  0%,
+  24%,
+  100% {
+    transform: none;
+  }
+  5% {
+    transform: rotate(1.3deg);
+  }
+  11% {
+    transform: rotate(-0.9deg);
+  }
+  17% {
+    transform: rotate(0.4deg);
+  }
+}
+.fresh h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fresh h2 .icon {
+  transform-origin: 50% 10%;
+  animation: bell 4s ease-in-out infinite;
+}
+@keyframes bell {
+  0%,
+  28%,
+  100% {
+    transform: none;
+  }
+  4%,
+  16% {
+    transform: rotate(18deg);
+  }
+  10%,
+  22% {
+    transform: rotate(-16deg);
+  }
+}
+
+.cook h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+}
+.little-wok {
+  width: 58px;
+  height: 32px;
+  overflow: visible;
+}
+.little-wok .pan {
+  fill: #35454d;
+}
+.little-wok .handle,
+.little-wok .pan-rim {
+  fill: none;
+  stroke: #35454d;
+  stroke-width: 9;
+  stroke-linecap: round;
+}
+.little-wok .pan-rim {
+  stroke: #8496a0;
+  stroke-width: 6;
+}
+.halves b {
+  display: inline-block;
+  animation: hop 0.35s;
+}
+/* Just finished: the card lights up once. */
+.pickup {
+  position: relative;
+  animation: served 1.4s ease-out;
+}
+@keyframes served {
+  from {
+    background: #bfe5d3;
+  }
+}
+.idle {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 24px 0;
+  color: var(--ink-soft);
+  text-align: center;
+}
+.cat-nap {
+  width: min(210px, 52vw);
+  overflow: visible;
+}
+.fur {
+  fill: #f3a24a;
+}
+.patch {
+  fill: #fff3df;
+}
+.haunch,
+.face,
+.tail,
+.snore path {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.haunch {
+  stroke: #cf7d27;
+  stroke-width: 3;
+}
+.face {
+  stroke: #5b3413;
+  stroke-width: 2;
+}
+.tail {
+  stroke: #f3a24a;
+  stroke-width: 11;
+  transform-origin: 154px 50px;
+  animation: tail 5s ease-in-out infinite;
+}
+.breath {
+  transform-origin: 110px 61px;
+  animation: breathe 3.6s ease-in-out infinite;
+}
+.snore path {
+  stroke: #9aa7ad;
+  stroke-width: 3;
+  animation: snore 3.6s ease-in-out infinite backwards;
+}
+.snore path + path {
+  animation-delay: 0.7s;
+}
+@keyframes breathe {
+  50% {
+    transform: scaleY(1.05);
+  }
+}
+@keyframes tail {
+  0%,
+  60%,
+  100% {
+    transform: none;
+  }
+  72% {
+    transform: rotate(-9deg);
+  }
+  84% {
+    transform: rotate(5deg);
+  }
+}
+@keyframes snore {
+  from,
+  to {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  50% {
+    opacity: 1;
+    transform: none;
+  }
 }
 .fresh {
   padding: 16px 20px 20px;
@@ -1428,6 +1643,7 @@ input.short {
   background: var(--amber-pale);
 }
 .slip {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 16px;
