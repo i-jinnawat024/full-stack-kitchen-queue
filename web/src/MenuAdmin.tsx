@@ -209,7 +209,7 @@ function OwnerPin({ onDone, onCancel }: { onDone: () => void; onCancel: () => vo
       <form className="sheet-body form" onSubmit={submit}>
         <label>
           <span className="label">PIN เจ้าของร้าน</span>
-          <input type="password" inputMode="numeric" autoComplete="off" autoFocus value={pin} onChange={(e) => setPin(e.target.value)} />
+          <input type="password" inputMode="text" autoComplete="off" autoFocus value={pin} onChange={(e) => setPin(e.target.value)} />
         </label>
         <p className="small muted">แก้ไขได้ 15 นาที แล้วระบบจะล็อกเอง</p>
         {error && (

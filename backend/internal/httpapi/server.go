@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"time"
 
-	"golang.org/x/time/rate"
-
 	"lineorder/internal/line"
 	"lineorder/internal/obs"
 	"lineorder/internal/realtime"
@@ -39,18 +37,17 @@ type Deps struct {
 
 type api struct {
 	Deps
-	loginLimiter *rate.Limiter
-	ownerLimiter *rate.Limiter
+	loginFails *failLimiter
+	ownerFails *failLimiter
 }
 
 func NewHandler(d Deps) http.Handler {
 	a := &api{
 		Deps: d,
-		// At most 1 PIN guess per second (bursts of 5) for the whole shop,
-		// which makes guessing a 6 digit PIN take days (a 4 digit one: hours).
-		loginLimiter: rate.NewLimiter(rate.Every(time.Second), 5),
-		// Its own budget, so wrong owner PINs never lock the kitchen out.
-		ownerLimiter: rate.NewLimiter(rate.Every(time.Second), 5),
+		// Wrong PIN guesses are limited per client address (see loginlimit.go).
+		// The owner PIN has its own budget, so wrong ones never lock the kitchen out.
+		loginFails: newFailLimiter(),
+		ownerFails: newFailLimiter(),
 	}
 
 	mux := http.NewServeMux()

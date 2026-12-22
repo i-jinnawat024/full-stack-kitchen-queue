@@ -65,6 +65,8 @@ image.
 
 Go back by hand: `./deploy.sh --rollback` (to the image that ran before the last successful deploy).
 
+"Healthy" here means `/healthz` answers, and that only pings the database: it does not place an order. Migrations only go forward, so an image older than the schema can run but still fail. Migration `00005` keeps images back to Phase 0 able to insert orders; below that, check by hand that an order can be placed (open the app from LINE and order one dish) after any rollback.
+
 **Migrations only go forward.** The app applies new migrations when it starts, and rolling back the *image* does not
 undo them. So write migrations that the previous version can live with (add a column or table in one release; stop
 using and drop the old one in a later release). If a release has to be undone together with its migration, restore

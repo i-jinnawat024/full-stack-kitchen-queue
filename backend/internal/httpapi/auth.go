@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 var errUnauthorized = errors.New("unauthorized")
@@ -97,14 +95,14 @@ func (a *api) isOwner(r *http.Request) bool {
 }
 
 func (a *api) shopLogin(w http.ResponseWriter, r *http.Request) {
-	if a.checkPIN(w, r, a.loginLimiter, a.ShopPIN) {
+	if a.checkPIN(w, r, a.loginFails, a.ShopPIN) {
 		a.setShopSession(w, r)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 func (a *api) ownerLogin(w http.ResponseWriter, r *http.Request) {
-	if a.checkPIN(w, r, a.ownerLimiter, a.OwnerPIN) {
+	if a.checkPIN(w, r, a.ownerFails, a.OwnerPIN) {
 		setSessionCookie(w, r, ownerCookie, signSession(a.SessionSecret, kindOwner, time.Now().Add(ownerTTL)), int(ownerTTL.Seconds()))
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -116,8 +114,12 @@ func (a *api) ownerLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 // checkPIN reads {"pin": "..."} and answers the request itself when it is wrong.
-func (a *api) checkPIN(w http.ResponseWriter, r *http.Request, limiter *rate.Limiter, pin string) bool {
-	if !limiter.Allow() {
+func (a *api) checkPIN(w http.ResponseWriter, r *http.Request, fails *failLimiter, pin string) bool {
+	// Take a guess from this address's budget first; hand it back on success,
+	// so only wrong PINs count and the owner is never locked out by someone
+	// else guessing from another address.
+	refund, ok := fails.reserve(clientIP(r))
+	if !ok {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "ลองบ่อยเกินไป รอสักครู่")
 		return false
 	}
@@ -134,6 +136,7 @@ func (a *api) checkPIN(w http.ResponseWriter, r *http.Request, limiter *rate.Lim
 		writeError(w, http.StatusUnauthorized, "wrong_pin", "PIN ไม่ถูกต้อง")
 		return false
 	}
+	refund()
 	return true
 }
 
