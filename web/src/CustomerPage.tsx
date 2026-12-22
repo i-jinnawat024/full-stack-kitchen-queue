@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { api, ApiError, baht, errorText, hoursText, msUntilOpening, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { api, ApiError, baht, errorText, hoursText, msUntilOpening, photoUrl, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
 import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
 import { ClosedSign } from './ClosedSign'
@@ -141,7 +141,12 @@ function Ordering({ session }: { session: Session }) {
 
   // A page left open must not go on saying "closed" after the shop has opened.
   useEffect(() => {
-    if (!shop || shop.open || !shop.accepting_orders) return
+    if (!shop || shop.open) return
+    if (!shop.accepting_orders) {
+      // A break ends when the kitchen says so. Once a minute, because every request counts against the free plan.
+      const t = setInterval(() => document.visibilityState === 'visible' && loadShop().catch(() => {}), 60_000)
+      return () => clearInterval(t)
+    }
     // Up to a minute late, so that everyone waiting does not ask at once.
     const t = setTimeout(() => loadShop().catch(() => {}), msUntilOpening(shop) + 2_000 + Math.random() * 58_000)
     return () => clearTimeout(t)
@@ -152,7 +157,12 @@ function Ordering({ session }: { session: Session }) {
   const methods = shop?.payment_methods ?? ['cash']
   const payment: PaymentMethod = methods.includes(method) ? method : 'cash'
 
+  const inBill = (item: MenuItem) => cart.filter((l) => l.item.id === item.id).reduce((s, l) => s + l.qty, 0)
+  /** How many more of it can be ordered, whatever the options. */
+  const room = (item: MenuItem) => (item.remaining ?? Infinity) - inBill(item)
+
   function add(item: MenuItem, options: string[], qty: number) {
+    if (qty > room(item)) return
     const key = lineKey(item.id, options)
     setCart((c) =>
       c.some((l) => l.key === key)
@@ -280,6 +290,7 @@ function Ordering({ session }: { session: Session }) {
       {error}
     </p>
   )
+  const hasPhotos = menu.some((m) => m.photo) // then every row keeps the space, so the names line up
   const dialogs = asking && <Confirm question={asking} onClose={() => setAsking(null)} />
 
   if (view === 'cart') {
@@ -299,7 +310,7 @@ function Ordering({ session }: { session: Session }) {
                 {l.options.length > 0 && <em>{l.options.join(', ')}</em>}
                 <span className="soft">{baht(l.item.price_satang * l.qty)}</span>
               </div>
-              <Stepper qty={l.qty} max={MAX_QTY} onChange={(d) => changeQty(l.key, d)} label={l.item.name} />
+              <Stepper qty={l.qty} max={Math.min(MAX_QTY, l.qty + Math.max(0, room(l.item)))} onChange={(d) => changeQty(l.key, d)} label={l.item.name} />
             </div>
           ))}
           {cart.length === 0 && <p>ยังไม่มีอาหารในบิล</p>}
@@ -408,11 +419,12 @@ function Ordering({ session }: { session: Session }) {
         <ul className="menu">
           {menu.map((m) => {
             const soldOut = m.remaining === 0
-            const chosen = cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)
+            const chosen = inBill(m)
             return (
               <li key={m.id}>
                 {/* The whole row is the button: a big target for a thumb. */}
-                <button disabled={soldOut} onClick={() => (m.options.length > 0 ? setPicking(m) : add(m, [], 1))}>
+                <button disabled={room(m) <= 0} onClick={() => (m.options.length > 0 ? setPicking(m) : add(m, [], 1))}>
+                  {hasPhotos && (m.photo ? <img className="thumb" src={photoUrl(m.photo)} alt="" loading="lazy" /> : <span className="thumb" />)}
                   <span className="dish">
                     <span className="name">{m.name}</span>
                     <span className="leader" aria-hidden="true" />
@@ -436,7 +448,7 @@ function Ordering({ session }: { session: Session }) {
         </div>
       )}
       {picking && (
-        <DishSheet key={picking.id} item={picking} onClose={() => setPicking(null)} onAdd={(options, qty) => add(picking, options, qty)} />
+        <DishSheet key={picking.id} item={picking} room={room(picking)} onClose={() => setPicking(null)} onAdd={(options, qty) => add(picking, options, qty)} />
       )}
       {dialogs}
     </main>
@@ -450,7 +462,7 @@ function headline(o: Order): [string, string] {
     case 'CONFIRMED':
       return ['ส่งถึงร้านแล้ว', 'รอร้านกดรับสักครู่']
     case 'PREPARING':
-      return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', 'ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก']
+      return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', `${o.paid_at ? 'ร้านได้รับเงินแล้ว ' : ''}ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก`]
     case 'READY':
       return ['เสร็จแล้ว มารับได้เลย', 'บอกเลขคิวนี้ที่ร้าน']
     case 'EXPIRED':
@@ -526,11 +538,12 @@ function Pay({ order }: { order: Order }) {
 }
 
 /** Options and quantity for one dish. */
-function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => void; onAdd: (options: string[], qty: number) => void }) {
+function DishSheet({ item, room, onClose, onAdd }: { item: MenuItem; room: number; onClose: () => void; onAdd: (options: string[], qty: number) => void }) {
   const [chosen, setChosen] = useState<string[]>([])
   const [qty, setQty] = useState(1)
   return (
     <Sheet title={item.name} onClose={onClose}>
+      {item.photo && <img className="photo" src={photoUrl(item.photo)} alt="" />}
       <div className="options">
         {item.options.map((o) => (
           <label key={o} className="choice">
@@ -544,7 +557,7 @@ function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => vo
         ))}
       </div>
       <div className="sheet-foot">
-        <Stepper qty={qty} min={1} max={Math.min(MAX_QTY, item.remaining ?? MAX_QTY)} onChange={(d) => setQty((q) => q + d)} label={item.name} />
+        <Stepper qty={qty} min={1} max={Math.min(MAX_QTY, room)} onChange={(d) => setQty((q) => q + d)} label={item.name} />
         <button
           className="main wide grow"
           onClick={() => {

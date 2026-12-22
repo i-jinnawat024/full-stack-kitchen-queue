@@ -1,7 +1,7 @@
 import { runDurableObjectAlarm, evictDurableObject } from 'cloudflare:test'
 import { createHmac } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SHOP_TTL, signSession } from '../src/auth'
+import { SESSION_TTL, signSession } from '../src/auth'
 import { loadConfig } from '../src/config'
 import type { Order } from '../src/store'
 import { api, at, cookiesOf, dish, env, errorCode, inShop, MINUTE, newShop, shopStub, type Req } from './helpers'
@@ -21,9 +21,10 @@ const order = (user: string, key: string, id: number, qty = 1, over: object = {}
     method: 'POST', user, headers: { 'Idempotency-Key': key },
     body: { items: [{ menu_item_id: id, qty, options: [] }], note: '', payment_method: 'cash', ...over },
   })
-const login = async (path = '/api/shop/login', pin = '1234', r: Req = {}) =>
-  api(path, { method: 'POST', body: { pin }, ...r })
+const login = async (pin = '1234', r: Req = {}) => api('/api/shop/login', { method: 'POST', body: { pin }, ...r })
 const shopCookie = async () => cookiesOf(await login())
+const ownerCookie = async () => cookiesOf(await login('123456'))
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
 const tally = async (all: Promise<Response>[]) => {
   const out: Record<string, number> = {}
   for (const res of await Promise.all(all)) {
@@ -162,8 +163,8 @@ describe('the kitchen screen', () => {
     const secret = loadConfig(env).sessionKeys.shop
     const now = Math.floor(Date.now() / 1000)
     const ask = (left: number) => api('/api/shop/orders', { cookie: `shop_session=${signSession(secret, 'shop', now + left)}` })
-    const fresh = await ask(SHOP_TTL - 60)
-    const old = await ask(SHOP_TTL / 2 - 60)
+    const fresh = await ask(SESSION_TTL - 60)
+    const old = await ask(SESSION_TTL / 2 - 60)
     expect([fresh.status, fresh.headers.has('Set-Cookie')]).toEqual([200, false])
     expect([old.status, old.headers.has('Set-Cookie')]).toEqual([200, true])
     expect((await ask(-60)).status).toBe(401)
@@ -172,17 +173,17 @@ describe('the kitchen screen', () => {
     const old = await shopCookie()
     env.SHOP_PIN = 'new-pin-9'
     expect((await api('/api/shop/orders', { cookie: old })).status).toBe(401)
-    const fresh = cookiesOf(await login('/api/shop/login', 'new-pin-9'))
+    const fresh = cookiesOf(await login('new-pin-9'))
     expect((await api('/api/shop/orders', { cookie: fresh })).status).toBe(200)
   })
   it('sets cookies scripts cannot read, Secure on https', async () => {
     const res = await login()
     expect(res.status).toBe(204)
-    expect(res.headers.get('Set-Cookie')).toMatch(/^shop_session=.*Path=\/api\/shop; Max-Age=43200; HttpOnly; SameSite=Lax$/)
-    expect((await login('/api/shop/login', '1234', { origin: 'https://localhost' })).headers.get('Set-Cookie')).toMatch(/; Secure$/)
+    expect(res.headers.getSetCookie()[0]).toMatch(/^shop_session=.*Path=\/api\/shop; Max-Age=43200; HttpOnly; SameSite=Lax$/)
+    expect((await login('1234', { origin: 'https://localhost' })).headers.get('Set-Cookie')).toMatch(/; Secure$/)
   })
   it('slows down PIN guessing without locking out the shop', async () => {
-    const from = (ip: string, pin: string) => login('/api/shop/login', pin, { ip }).then((r) => r.status)
+    const from = (ip: string, pin: string) => login(pin, { ip }).then((r) => r.status)
     expect(await Promise.all(Array.from({ length: 8 }, () => from('198.51.100.7', '0000'))))
       .toSatisfy((all: number[]) => all.filter((s) => s === 401).length === 5 && all.filter((s) => s === 429).length === 3)
     expect(await from('198.51.100.7', '1234')).toBe(429)
@@ -192,11 +193,21 @@ describe('the kitchen screen', () => {
     expect(await from('2001:db8:1:2::ffff', '1234')).toBe(429)
     expect(await from('2001:db8:1:3::1', '1234')).toBe(204)
   })
-  it('counts wrong owner PINs apart, and right ones not at all', async () => {
-    const cookie = await shopCookie()
-    for (let i = 0; i < 5; i++) expect((await login('/api/shop/owner', '000000', { cookie })).status).toBe(401)
-    expect((await login('/api/shop/owner', '123456', { cookie })).status).toBe(429)
-    for (let i = 0; i < 8; i++) expect((await login()).status).toBe(204)
+  it('knows the owner from staff by the PIN', async () => {
+    const role = async (cookie: string) => ((await (await api('/api/shop/settings', { cookie })).json()) as { is_owner: boolean }).is_owner
+    expect(await role(await shopCookie())).toBe(false)
+    expect(await role(await ownerCookie())).toBe(true)
+    // Staff logging in on the owner's screen, and logging out, both take the owner's rights away.
+    expect((await login()).headers.getSetCookie()[1]).toMatch(/^owner_session=;.*Max-Age=0/)
+    const out = (await api('/api/shop/login', { method: 'DELETE' })).headers.getSetCookie()
+    expect(out.map((c) => /^(\w+)=;.*Max-Age=0/.exec(c)?.[1])).toEqual(['shop_session', 'owner_session'])
+    for (let i = 0; i < 8; i++) expect((await login('123456')).status).toBe(204) // right PINs cost nothing
+  })
+  it('keeps the owner logged in as long as the kitchen', async () => {
+    const { sessionKeys } = loadConfig(env)
+    const exp = Math.floor(Date.now() / 1000) + SESSION_TTL / 2 - 60
+    const cookie = (['shop', 'owner'] as const).map((k) => `${k}_session=${signSession(sessionKeys[k], k, exp)}`).join('; ')
+    expect(cookiesOf(await api('/api/shop/orders', { cookie }))).toMatch(/^shop_session=.+; owner_session=.+$/)
   })
   it('changes the menu only with the owner PIN', async () => {
     const id = await inShop((s) => dish(s))
@@ -205,6 +216,7 @@ describe('the kitchen screen', () => {
     const calls: [string, string, unknown][] = [
       ['POST', '/api/shop/menu', input], ['PUT', `/api/shop/menu/${id}`, input], ['DELETE', `/api/shop/menu/${id}`, undefined],
       ['POST', `/api/shop/menu/${id}/restore`, undefined], ['PUT', '/api/shop/menu-order', { ids: [id] }],
+      ['PUT', `/api/shop/menu/${id}/photo`, JPEG], ['DELETE', `/api/shop/menu/${id}/photo`, undefined],
     ]
     const stolen = `${staff}; ${staff.replace('shop_session', 'owner_session')}` // their own cookie under the owner's name
     for (const [method, path, body] of calls) {
@@ -212,14 +224,36 @@ describe('the kitchen screen', () => {
       expect((await api(path, { method, body, cookie: staff })).status).toBe(403)
       expect((await api(path, { method, body, cookie: stolen })).status).toBe(403)
     }
-    expect((await login('/api/shop/owner', '123456')).status).toBe(401) // the shop session comes first
-    expect((await login('/api/shop/owner', '1234', { cookie: staff })).status).toBe(401)
-    const boss = `${staff}; ${cookiesOf(await login('/api/shop/owner', '123456', { cookie: staff }))}`
+    const boss = await ownerCookie()
     const done: number[] = []
     for (const [method, path, body] of calls) done.push((await api(path, { method, body, cookie: boss })).status)
-    expect(done).toEqual([201, 200, 200, 200, 204])
+    expect(done).toEqual([201, 200, 200, 200, 204, 200, 200])
     expect(await (await api('/api/shop/menu', { cookie: boss })).json()).toMatchObject({ is_owner: true })
     expect((await api(`/api/shop/menu/${id}`, { method: 'PATCH', body: { is_available: false }, cookie: staff })).status).toBe(200)
+  })
+  it('gives customers the photo of a dish', async () => {
+    const id = await inShop((s) => dish(s))
+    const cookie = await ownerCookie()
+    const put = async (body: Uint8Array) => api(`/api/shop/menu/${id}/photo`, { method: 'PUT', body, cookie })
+    const shown = async () => ((await (await api('/api/menu')).json()) as { items: { photo: string | null }[] }).items[0].photo
+    expect(await shown()).toBeNull()
+    expect((await put(new TextEncoder().encode('<svg onload=alert(1)>'))).status).toBe(400)
+    expect((await put(new Uint8Array(400 * 1024 + 1).fill(0xff))).status).toBe(400)
+    expect((await put(JPEG)).status).toBe(200)
+
+    const first = await shown()
+    const res = await api(`/api/photos/${first}`)
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(JPEG)
+    expect(res.headers.get('Content-Type')).toBe('image/jpeg')
+    expect(res.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable')
+
+    await put(new Uint8Array([...JPEG, 9])) // another photo is another address
+    expect(await shown()).not.toBe(first)
+    const gone = await api(`/api/photos/${first}`)
+    expect([gone.status, gone.headers.get('Cache-Control')]).toEqual([404, 'no-store'])
+    await api(`/api/shop/menu/${id}/photo`, { method: 'DELETE', cookie })
+    expect(await shown()).toBeNull()
+    expect(await inShop((_s, _shop, state) => state.storage.sql.exec('SELECT COUNT(*) AS n FROM menu_photos').one().n)).toBe(0)
   })
   it('is told at once about a new order, even after the object slept', async () => {
     const id = await inShop((s) => dish(s))

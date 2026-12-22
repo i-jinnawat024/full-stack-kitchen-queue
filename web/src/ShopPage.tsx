@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopStatus, type Status } from './api'
+import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopSettings, type Status } from './api'
 import MenuAdmin from './MenuAdmin'
 import { Confirm, Lines, Switch, type Question } from './ui'
 
@@ -100,7 +100,7 @@ export default function ShopPage() {
   const [tab, setTab] = useState<(typeof TABS)[number][0]>('kitchen')
   const [side, setSide] = useState<'cook' | 'ready'>('cook') // phones show one half at a time
   const [orders, setOrders] = useState<Order[]>([])
-  const [shop, setShop] = useState<ShopStatus | null>(null)
+  const [shop, setShop] = useState<ShopSettings | null>(null)
   const [live, setLive] = useState(false)
   const [error, setError] = useState('')
   const [asking, setAsking] = useState<Question | null>(null)
@@ -250,6 +250,17 @@ export default function ShopPage() {
     }
   }
 
+  async function logout() {
+    try {
+      await api.shopLogout()
+      setShop(null)
+      setTab('kitchen')
+      setAuthed(false)
+    } catch (e) {
+      setError(errorText(e))
+    }
+  }
+
   if (authed === null) return <div className="blank">กำลังเชื่อมต่อ ถ้าค้างนานให้ตรวจอินเทอร์เน็ตของเครื่องนี้</div>
   if (!authed) return <PinLogin onDone={() => setAuthed(null)} />
 
@@ -308,7 +319,7 @@ export default function ShopPage() {
       )}
 
       {tab === 'menu' && <MenuAdmin />}
-      {tab === 'shop' && shop && <ShopSettings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} />}
+      {tab === 'shop' && shop && <Settings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} onLogout={logout} />}
       {tab === 'kitchen' && (
         <>
           {fresh.length > 0 && (
@@ -453,16 +464,18 @@ const toMinute = (hhmm: string) => {
   return h * 60 + m
 }
 
-function ShopSettings({
+function Settings({
   shop,
   onChange,
   muted,
   onMute,
+  onLogout,
 }: {
-  shop: ShopStatus
+  shop: ShopSettings
   onChange: (patch: Parameters<typeof api.shopUpdateSettings>[0]) => Promise<void>
   muted: boolean
   onMute: (muted: boolean) => void
+  onLogout: () => void
 }) {
   const [from, setFrom] = useState(minuteToClock(shop.open_minute))
   const [to, setTo] = useState(minuteToClock(shop.close_minute))
@@ -517,6 +530,17 @@ function ShopSettings({
           </button>
         )}
       </section>
+      <section>
+        <div className="row">
+          <div>
+            <h2>เข้าใช้ในฐานะ{shop.is_owner ? 'เจ้าของร้าน' : 'พนักงาน'}</h2>
+            <p className="soft">{shop.is_owner ? 'แก้เมนู รูป และราคาได้' : 'ถ้าจะแก้เมนู รูป หรือราคา ให้ออกแล้วเข้าด้วย PIN เจ้าของร้าน'}</p>
+          </div>
+          <button className="quiet" onClick={onLogout}>
+            ออกจากระบบ
+          </button>
+        </div>
+      </section>
     </div>
   )
 }
@@ -538,9 +562,9 @@ function PinLogin({ onDone }: { onDone: () => void }) {
   return (
     <main className="login">
       <form onSubmit={submit}>
-        <h1>จอครัว</h1>
+        <h1>เข้าหน้าร้าน</h1>
         <label className="field">
-          <span>PIN ร้าน</span>
+          <span>PIN พนักงานหรือเจ้าของร้าน</span>
           {/* The PIN has letters too, so not a number pad. */}
           <input type="password" autoComplete="current-password" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
         </label>
@@ -549,7 +573,7 @@ function PinLogin({ onDone }: { onDone: () => void }) {
             {error}
           </p>
         )}
-        <button className="main big">เข้าจอครัว</button>
+        <button className="main big">เข้าสู่ระบบ</button>
       </form>
     </main>
   )

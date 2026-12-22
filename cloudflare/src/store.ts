@@ -94,6 +94,11 @@ const MIGRATIONS = [
   -- Wrong PIN guesses left per client address (see takeGuess).
   CREATE TABLE pin_fails (key TEXT PRIMARY KEY, tokens REAL NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
   `,
+  `
+  -- A new photo gets a new id, so phones may keep each one forever. No photo: menu_items.photo is NULL.
+  CREATE TABLE menu_photos (id TEXT PRIMARY KEY, data BLOB NOT NULL);
+  ALTER TABLE menu_items ADD COLUMN photo TEXT REFERENCES menu_photos (id);
+  `,
 ]
 
 export interface OrderRow {
@@ -132,6 +137,7 @@ export interface MenuItem {
   remaining: number | null // null = unlimited
   options: string[]
   sort_order: number
+  photo: string | null // its id, for GET /api/photos/{id}
   deleted?: true
 }
 
@@ -270,8 +276,7 @@ export class Store {
   /** Moves an order to a new status, with its stock release and LINE message, if this actor may do that. */
   transition(id: string, to: Status, actor: Actor): Order {
     this.tx(() => {
-      const [o] = this.rows<OrderRow & { sale_date: string }>(
-        `SELECT ${ORDER_COLUMNS}, sale_date FROM orders WHERE id = ?`, id)
+      const [o] = this.orders('WHERE id = ?', id)
       if (!o) throw notFound()
       if (actor.kind === 'customer') {
         if (actor.userId !== o.line_user_id) throw notFound() // do not reveal that someone else's order exists
@@ -291,7 +296,7 @@ export class Store {
         this.run(
           `UPDATE menu_daily_sales SET sold = MAX(sold - x.qty, 0)
            FROM (SELECT menu_item_id AS item, SUM(qty) AS qty FROM order_items WHERE order_id = ? GROUP BY 1) AS x
-           WHERE menu_item_id = x.item AND sale_date = ?`, id, o.sale_date)
+           WHERE menu_item_id = x.item AND sale_date = (SELECT sale_date FROM orders WHERE id = ?)`, id, id)
       }
       if (o.status === 'READY') { // taken back, or already at the counter
         this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND status = 'PENDING'`, id)
@@ -362,7 +367,7 @@ export class Store {
 
   private menuRows(where: string, ...args: SqlStorageValue[]): MenuItem[] {
     interface Row {
-      id: number; name: string; price_satang: number; is_available: number; daily_limit: number | null; options: string; sort_order: number; sold: number; deleted_at: number | null
+      id: number; name: string; price_satang: number; is_available: number; daily_limit: number | null; options: string; sort_order: number; photo: string | null; sold: number; deleted_at: number | null
     }
     return this.rows<Row>(
       `SELECT m.*, COALESCE(d.sold, 0) AS sold FROM menu_items m
@@ -372,7 +377,7 @@ export class Store {
       id: r.id, name: r.name, price_satang: r.price_satang, is_available: r.is_available === 1,
       daily_limit: r.daily_limit, sold_today: r.sold,
       remaining: r.daily_limit === null ? null : Math.max(r.daily_limit - r.sold, 0),
-      options: JSON.parse(r.options) as string[], sort_order: r.sort_order,
+      options: JSON.parse(r.options) as string[], sort_order: r.sort_order, photo: r.photo,
       ...(r.deleted_at !== null && { deleted: true as const }),
     }))
   }
@@ -424,6 +429,23 @@ export class Store {
     this.menuItem(id)
     this.run('UPDATE menu_items SET deleted_at = ? WHERE id = ?', deleted ? this.now() : null, id)
     return this.menuItem(id)
+  }
+
+  /** Replaces the dish's photo, or takes it away when data is null. */
+  setPhoto(id: number, data: ArrayBuffer | null): MenuItem {
+    const old = this.liveMenuItem(id).photo
+    this.tx(() => {
+      const photo = data && crypto.randomUUID()
+      if (photo) this.run('INSERT INTO menu_photos (id, data) VALUES (?, ?)', photo, data)
+      this.run('UPDATE menu_items SET photo = ? WHERE id = ?', photo, id)
+      if (old) this.run('DELETE FROM menu_photos WHERE id = ?', old)
+    })
+    return this.menuItem(id)
+  }
+  photo(id: string): ArrayBuffer {
+    const [p] = this.rows<{ data: ArrayBuffer }>('SELECT data FROM menu_photos WHERE id = ?', id)
+    if (!p) throw notFound()
+    return p.data
   }
 
   reorderMenu(ids: number[]) {

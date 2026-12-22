@@ -62,19 +62,36 @@ export const customerMayCancel = (from: Status) => from === 'PENDING_PAYMENT' ||
  */
 export const READY_DELAY_MS = 8_000
 
-/** The LINE message for a customer whose order moves to `to`, or '' for none. Each one uses the monthly quota. */
+export interface Dish {
+  name: string
+  qty: number
+  options: string[]
+}
+const DISHES_SHOWN = 10 // LINE refuses a text over 5,000 characters
+/** "• กะเพรา x2 (ไม่เผ็ด)", one line per dish. */
+function dishList(dishes: Dish[]): string {
+  const lines = dishes.slice(0, DISHES_SHOWN).map((d) => {
+    const text = `• ${d.name} x${d.qty}${d.options.length > 0 ? ` (${d.options.join(', ')})` : ''}`
+    return chars(text) > 120 ? `${[...text].slice(0, 119).join('')}…` : text
+  })
+  if (dishes.length > lines.length) lines.push(`และอีก ${dishes.length - lines.length} รายการ`)
+  return lines.join('\n')
+}
+
+/**
+ * The LINE message for a customer whose order moves to `to`, or '' for none. Each one uses the monthly quota,
+ * so "we got your money" is only on the page: its status changes to cooking.
+ */
 export function notificationFor(
-  o: { order_no: string; status: Status; total_satang: number; payment_method: PaymentMethod }, to: Status, actor: ActorKind,
+  o: { order_no: string; total_satang: number; payment_method: PaymentMethod; items: Dish[] }, to: Status, actor: ActorKind,
 ): string {
+  const dishes = `\n\n${dishList(o.items)}`
   if (to === 'READY') {
-    const pay = o.payment_method === 'cash' ? `\nจ่ายที่ร้าน ${o.total_satang / 100} บาท` : ''
-    return `อาหารเสร็จแล้วครับ 🍽️\nคิว #${o.order_no} มารับที่ร้านได้เลย${pay}`
+    const pay = o.payment_method === 'cash' ? `\n\nจ่ายที่ร้าน ${o.total_satang / 100} บาท` : ''
+    return `อาหารเสร็จแล้วครับ 🍽️\nคิว #${o.order_no} มารับที่ร้านได้เลย${dishes}${pay}`
   }
-  if (to === 'PREPARING' && o.status === 'PENDING_PAYMENT') {
-    return `ร้านได้รับเงินคิว #${o.order_no} แล้วครับ กำลังทำอาหาร เสร็จแล้วจะบอกทางนี้`
-  }
-  if (to === 'EXPIRED') return `คิว #${o.order_no} หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้วโปรดแจ้งร้าน`
-  if (to === 'CANCELLED' && actor === 'shop') return `ขออภัย ร้านยกเลิกคิว #${o.order_no} แล้วครับ`
+  if (to === 'EXPIRED') return `คิว #${o.order_no} หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้วโปรดแจ้งร้าน${dishes}`
+  if (to === 'CANCELLED' && actor === 'shop') return `ขออภัย ร้านยกเลิกคิว #${o.order_no} แล้วครับ${dishes}`
   return ''
 }
 
@@ -160,6 +177,12 @@ export function normalizeMenu(input: MenuInput): MenuInput {
   if (options.some((o) => chars(o) > 40)) throw invalid('ตัวเลือกยาวได้ไม่เกิน 40 ตัวอักษร')
   if (options.length > 12) throw invalid('ใส่ตัวเลือกได้ไม่เกิน 12 อย่าง')
   return { name, price_satang: input.price_satang, options, daily_limit: limit }
+}
+
+/** Photos arrive already made small by the owner's page; this only keeps out what is not one. */
+export const MAX_PHOTO_BYTES = 400 * 1024
+export function checkPhoto(data: Uint8Array) {
+  if (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) throw invalid('รูปต้องเป็นไฟล์ JPEG')
 }
 
 // ---- owner alert ----

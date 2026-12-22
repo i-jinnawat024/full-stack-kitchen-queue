@@ -222,7 +222,7 @@ describe('PromptPay', () => {
       const o = place(s, 'UA', 'a-1', [line(dish(s), 1)], pay)
       expect(codeOf(() => s.transition(o.id, 'PREPARING', customer('UA')))).toBe('invalid_transition')
       expect(s.transition(o.id, 'PREPARING', SHOP)).toMatchObject({ status: 'PREPARING', paid_at: at(11), pay_by: null })
-      expect(messages(state)).toHaveLength(1)
+      expect(messages(state)).toEqual([]) // the page says it; LINE is kept for "ready"
       expect(codeOf(() => s.transition(o.id, 'CANCELLED', customer('UA')))).toBe('invalid_transition')
       for (const to of ['READY', 'PICKED_UP'] as Status[]) s.transition(o.id, to, SHOP)
       expect(s.getOrder(o.id).paid_at).toBe(at(11))
@@ -308,5 +308,5 @@ it('runs each migration once', () =>
     dish(s)
     s.migrate()
     expect(s.menuForShop()).toHaveLength(1)
-    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }])
+    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }])
   }))
