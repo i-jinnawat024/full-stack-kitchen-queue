@@ -80,6 +80,9 @@ export class ApiError extends Error {
   }
 }
 
+// Without an answer by now there will be none. Longer than the server's own wait for LINE.
+const TIMEOUT_MS = 20_000
+
 type HeaderSource = () => Promise<Record<string, string>>
 let authHeaders: HeaderSource = async () => ({})
 
@@ -94,16 +97,24 @@ async function request<T>(
   body?: unknown,
   extraHeaders: Record<string, string> = {},
 ): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(await authHeaders()),
-      ...extraHeaders,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: 'same-origin',
-  })
+  const headers = { 'Content-Type': 'application/json', ...(await authHeaders()), ...extraHeaders }
+  const giveUp = new AbortController()
+  const timer = setTimeout(() => giveUp.abort(new Error('ไม่ได้รับคำตอบจากร้าน ตรวจอินเทอร์เน็ตแล้วลองใหม่')), TIMEOUT_MS)
+  try {
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      signal: giveUp.signal,
+    })
+    return await answer<T>(res)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function answer<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let code = 'error'
     let message = `เกิดข้อผิดพลาด (${res.status})`
@@ -117,7 +128,7 @@ async function request<T>(
     throw new ApiError(res.status, code, message)
   }
   if (res.status === 204) return undefined as T
-  return res.json() as Promise<T>
+  return (await res.json()) as T
 }
 
 export const api = {
@@ -167,6 +178,14 @@ export const baht = (satang: number) =>
 /** "12:15" in the viewer's time zone. The shop and its customers share one. */
 export const clock = (iso: string) =>
   new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
+
+/** The shop day a moment belongs to, as on the server: it turns over at 5 in the morning. */
+const shopDay = (ms: number) => new Date(ms - 5 * 3_600_000).toDateString()
+/** "21 ธ.ค. 18:40" for an order from an earlier shop day, whose number may be in use again today; otherwise ''. */
+export const oldOrderDate = (o: Order, now: number) =>
+  shopDay(Date.parse(o.created_at)) === shopDay(now)
+    ? ''
+    : `${new Date(o.created_at).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })} ${clock(o.created_at)}`
 
 /** 600 -> "10:00" */
 export const minuteToClock = (m: number) =>

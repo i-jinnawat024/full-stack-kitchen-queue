@@ -36,10 +36,10 @@ seed: ## Insert the sample menu (only if the menu is empty)
 psql: ## Open a SQL shell on the dev database
 	$(COMPOSE) exec db psql -U food -d food
 
-backend: ## Run the Go server on :8080
+backend: ## Run the old Go server on :8080 (the current web/ does not work with it)
 	cd backend && go run ./cmd/server
 
-web: ## Run the Vite dev server on :5173 (proxies /api to :8080)
+web: ## Run the Vite dev server on :5173 (proxies /api to cloudflare/ on :8787)
 	cd web && $(NODE) npm run dev
 
 test: ## Unit tests with the race detector

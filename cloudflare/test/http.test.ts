@@ -2,14 +2,17 @@ import { runDurableObjectAlarm, evictDurableObject } from 'cloudflare:test'
 import { createHmac } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SHOP_TTL, signSession } from '../src/auth'
+import { loadConfig } from '../src/config'
 import type { Order } from '../src/store'
-import { api, at, cookiesOf, dish, env, errorCode, inShop, newShop, shopStub, type Req } from './helpers'
+import { api, at, cookiesOf, dish, env, errorCode, inShop, MINUTE, newShop, shopStub, type Req } from './helpers'
 
 beforeEach(newShop)
 afterEach(() => {
   vi.restoreAllMocks()
   for (const k of ['DEV_AUTH', 'LINE_CHANNEL_SECRET', 'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_LOGIN_CHANNEL_ID', 'SHOP_ALERT_LINE_USER_IDS'] as const) delete env[k]
   env.DEV_AUTH = 'true'
+  env.PROMPTPAY_ID = '0812345678'
+  delete env.SHOP_PIN
 })
 
 const iso = (ms: number) => new Date(ms).toISOString()
@@ -88,6 +91,12 @@ describe('customers', () => {
     await api(`/api/shop/orders/${o.id}`, { method: 'PATCH', cookie, body: { status: 'PREPARING' } })
     expect(await (await api(`/api/orders/${o.id}`, { user: 'UA' })).text()).not.toContain('pay_qr')
   })
+  it('cannot choose PromptPay when the shop has none', async () => {
+    delete env.PROMPTPAY_ID
+    const id = await inShop((s) => dish(s))
+    expect(await (await api('/api/status')).json()).toMatchObject({ payment_methods: ['cash'] })
+    expect(await errorCode(await order('UA', 'key-1-xx', id, 1, { payment_method: 'promptpay' }))).toBe('invalid')
+  })
   it('get a clear error for bad input', async () => {
     const id = await inShop((s) => dish(s))
     expect(await errorCode(await order('UA', 'short', id))).toBe('idempotency_key')
@@ -111,6 +120,15 @@ describe('customers', () => {
     expect((await mine('forged')).status).toBe(401)
     expect([(await mine('genuine')).status, (await mine('genuine')).status]).toEqual([200, 200])
     expect(line).toHaveBeenCalledTimes(2) // the second "genuine" was remembered
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 6 * MINUTE)
+    await mine('genuine')
+    expect(line).toHaveBeenCalledTimes(3) // but not for long
+    line.mockImplementation(async () => Response.json({ sub: 'U-real', exp: (now + 7 * MINUTE) / 1000 }))
+    await mine('ends-soon')
+    vi.mocked(Date.now).mockReturnValue(now + 8 * MINUTE)
+    line.mockImplementation(async () => Response.json({}, { status: 400 }))
+    expect((await mine('ends-soon')).status).toBe(401) // never longer than LINE said
     line.mockRejectedValue(new Error('LINE is down'))
     expect((await mine('someone-else')).status).toBe(503) // not 401: nobody said they are not a customer
   })
@@ -141,7 +159,7 @@ describe('customers', () => {
 describe('the kitchen screen', () => {
   it('needs a session, renewed past half its life', async () => {
     expect((await api('/api/shop/orders')).status).toBe(401)
-    const secret = 'local-development-only-not-a-secret'
+    const secret = loadConfig(env).sessionKeys.shop
     const now = Math.floor(Date.now() / 1000)
     const ask = (left: number) => api('/api/shop/orders', { cookie: `shop_session=${signSession(secret, 'shop', now + left)}` })
     const fresh = await ask(SHOP_TTL - 60)
@@ -149,6 +167,13 @@ describe('the kitchen screen', () => {
     expect([fresh.status, fresh.headers.has('Set-Cookie')]).toEqual([200, false])
     expect([old.status, old.headers.has('Set-Cookie')]).toEqual([200, true])
     expect((await ask(-60)).status).toBe(401)
+  })
+  it('logs everyone out when its PIN changes', async () => {
+    const old = await shopCookie()
+    env.SHOP_PIN = 'new-pin-9'
+    expect((await api('/api/shop/orders', { cookie: old })).status).toBe(401)
+    const fresh = cookiesOf(await login('/api/shop/login', 'new-pin-9'))
+    expect((await api('/api/shop/orders', { cookie: fresh })).status).toBe(200)
   })
   it('sets cookies scripts cannot read, Secure on https', async () => {
     const res = await login()
@@ -166,6 +191,12 @@ describe('the kitchen screen', () => {
     for (let i = 0; i < 5; i++) await from(`2001:db8:1:2::${i + 1}`, '0000')
     expect(await from('2001:db8:1:2::ffff', '1234')).toBe(429)
     expect(await from('2001:db8:1:3::1', '1234')).toBe(204)
+  })
+  it('counts wrong owner PINs apart, and right ones not at all', async () => {
+    const cookie = await shopCookie()
+    for (let i = 0; i < 5; i++) expect((await login('/api/shop/owner', '000000', { cookie })).status).toBe(401)
+    expect((await login('/api/shop/owner', '123456', { cookie })).status).toBe(429)
+    for (let i = 0; i < 8; i++) expect((await login()).status).toBe(204)
   })
   it('changes the menu only with the owner PIN', async () => {
     const id = await inShop((s) => dish(s))
@@ -204,6 +235,18 @@ describe('the kitchen screen', () => {
     ws.send('ping')
     await order('UA', 'key-1-xx', id)
     await vi.waitFor(() => expect(got.sort()).toEqual(['changed', 'pong']))
+
+    const o = (await inShop((s) => s.activeOrders()))[0]
+    got.length = 0
+    await api(`/api/orders/${o.id}/cancel`, { method: 'POST', user: 'UA' })
+    await vi.waitFor(() => expect(got).toEqual(['changed']))
+
+    await order('UA', 'key-2-xx', id, 1, { payment_method: 'promptpay' })
+    await vi.waitFor(() => expect(got).toHaveLength(2))
+    got.length = 0
+    await inShop((_, shop) => void (shop.clock = () => at(11, 15)))
+    await runDurableObjectAlarm(shopStub()) // expires it
+    await vi.waitFor(() => expect(got).toEqual(['changed']))
     ws.close()
   })
   it('works through an order from new to picked up', async () => {
@@ -221,10 +264,18 @@ describe('the kitchen screen', () => {
 })
 
 describe('the alarm', () => {
-  const sendTo = (answer: (body: { to: string }, n: number) => Response) => {
+  /** Stands in for LINE; returns the pushes it gets. Strangers blocked the shop or never added it. */
+  const sendTo = (answer: (body: { to: string }, n: number) => Response, strangers: string[] = []) => {
     env.LINE_CHANNEL_ACCESS_TOKEN = 'token'
     let n = 0
-    return vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => answer(JSON.parse(String(init?.body)), ++n))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const profileOf = /\/profile\/(.+)$/.exec(String(url))?.[1]
+      if (profileOf) return new Response('{}', { status: strangers.includes(profileOf) ? 404 : 200 })
+      sent.push(init!)
+      return answer(JSON.parse(String(init?.body)), ++n)
+    })
+    const sent: RequestInit[] = []
+    return sent
   }
   const statuses = () => inShop((_, __, state) =>
     state.storage.sql.exec('SELECT status, attempts FROM notifications ORDER BY line_user_id').toArray())
@@ -238,7 +289,7 @@ describe('the alarm', () => {
     await setClock(at(11, 15))
     expect(await runDurableObjectAlarm(shopStub())).toBe(true)
     await inShop((s) => expect(s.getOrder(o.id).status).toBe('EXPIRED'))
-    expect(line).toHaveBeenCalledOnce()
+    expect(line).toHaveLength(1)
     expect(await statuses()).toEqual([{ status: 'SENT', attempts: 1 }])
     expect(await inShop((_, __, state) => state.storage.getAlarm())).toBeNull() // nothing left to do
   })
@@ -250,8 +301,47 @@ describe('the alarm', () => {
     expect(await inShop((_, __, state) => state.storage.getAlarm())).toBe(at(11, 3))
     await setClock(at(11, 3))
     await runDurableObjectAlarm(shopStub())
-    expect(line).toHaveBeenCalledOnce()
-    expect(String(line.mock.calls[0][1]?.body)).toContain('ยังไม่มีใครกดรับ')
+    expect(line).toHaveLength(1)
+    expect(String(line[0].body)).toContain('ยังไม่มีใครกดรับ')
+  })
+  it('moves forward when something more urgent comes up', async () => {
+    const id = await inShop((s) => dish(s))
+    const alarm = () => inShop((_, __, state) => state.storage.getAlarm())
+    await order('UA', 'key-1-xx', id, 1, { payment_method: 'promptpay' })
+    expect(await alarm()).toBe(at(11, 15))
+    const o = (await (await order('UB', 'key-2-xx', id)).json()) as Order
+    const cookie = await shopCookie()
+    for (const status of ['PREPARING', 'READY']) await api(`/api/shop/orders/${o.id}`, { method: 'PATCH', cookie, body: { status } })
+    expect(await alarm()).toBe(at(11) + 8_000)
+  })
+  it('does not call a message sent when LINE cannot deliver it', async () => {
+    const id = await inShop((s) => dish(s))
+    const cookie = await shopCookie()
+    for (const user of ['UA', 'UB']) {
+      const o = (await (await order(user, 'key-1-xx', id)).json()) as Order
+      for (const status of ['PREPARING', 'READY']) await api(`/api/shop/orders/${o.id}`, { method: 'PATCH', cookie, body: { status } })
+    }
+    const line = sendTo(() => Response.json({}), ['dev:UB']) // LINE says 200 to both
+    await setClock(at(11, 1))
+    await runDurableObjectAlarm(shopStub())
+    expect(line).toHaveLength(2)
+    await inShop((s) => expect(s.activeOrders().map((o) => [o.line_user_id, o.ready_notice]).sort()).toEqual([['dev:UA', 'SENT'], ['dev:UB', 'FAILED']]))
+  })
+  it('sends at most 20 at a time, the rest right after', async () => {
+    await inShop((s) => {
+      const id = dish(s)
+      for (let i = 0; i < 25; i++) {
+        const { order: o } = s.createOrder({ userId: `U${i}`, key: 'k', lines: [{ menu_item_id: id, qty: 1, options: [] }], note: '', payment: 'cash', payWithinMs: 0 })
+        for (const to of ['PREPARING', 'READY'] as const) s.transition(o.id, to, { kind: 'shop' })
+      }
+    })
+    const line = sendTo(() => Response.json({}))
+    await api('/healthz')
+    await setClock(at(11, 1))
+    await runDurableObjectAlarm(shopStub())
+    expect(line).toHaveLength(20) // two requests each; the free plan allows 50 per run
+    await runDurableObjectAlarm(shopStub())
+    expect(line).toHaveLength(25)
   })
   it('retries what may pass, with the same key, and gives up on the rest', async () => {
     const ready = (user: string) => inShop((s) => {
@@ -273,7 +363,7 @@ describe('the alarm', () => {
       expect(await runDurableObjectAlarm(shopStub())).toBe(true)
     }
     expect((await statuses())[1]).toEqual({ status: 'FAILED', attempts: 5 })
-    const keys = line.mock.calls.filter(([, i]) => String(i?.body).includes('U2-busy')).map(([, i]) => (i?.headers as Record<string, string>)['X-Line-Retry-Key'])
+    const keys = line.filter((i) => String(i.body).includes('U2-busy')).map((i) => (i.headers as Record<string, string>)['X-Line-Retry-Key'])
     expect([keys.length, new Set(keys).size]).toEqual([5, 1])
   })
 })

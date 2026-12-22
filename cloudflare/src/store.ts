@@ -4,9 +4,9 @@
 // method: 50 customers racing for the last 10 plates simply take turns.
 // tx() adds "all or nothing" when a rule refuses half way through.
 import {
-  ACTIVE, canTransition, checkCart, checkOptions, customerMayCancel, dateOf, invalid, invalidTransition, MAX_UNPAID,
+  ACTIVE, canTransition, checkCart, checkOptions, customerMayCancel, dateOf, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
   normalizeMenu, notFound, notificationFor, outOfHours, paused, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
-  tooManyUnpaid, unseenAlert, withinHours,
+  tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Settings, type Status,
 } from './domain'
 
@@ -209,12 +209,12 @@ export class Store {
     if (!withinHours(settings, now)) throw outOfHours(settings)
 
     const promptPay = input.payment === 'promptpay'
-    if (promptPay) {
-      if (!(input.payWithinMs > 0)) throw new Error('PromptPay order without a payment deadline')
-      const [{ n }] = this.rows<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM orders WHERE line_user_id = ? AND status = 'PENDING_PAYMENT'`, input.userId)
-      if (n >= MAX_UNPAID) throw tooManyUnpaid()
-    }
+    if (promptPay && !(input.payWithinMs > 0)) throw new Error('PromptPay order without a payment deadline')
+    const [{ n }] = this.rows<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM orders WHERE line_user_id = ? AND status = ?',
+      input.userId, promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED')
+    if (promptPay && n >= MAX_UNPAID) throw tooManyUnpaid()
+    if (!promptPay && n >= MAX_WAITING) throw tooManyWaiting()
 
     // Prices come from the database, never from the client.
     const ids = [...new Set(input.lines.map((l) => l.menu_item_id))]

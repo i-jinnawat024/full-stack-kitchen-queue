@@ -28,6 +28,8 @@ export const outOfHours = (s: Settings) =>
   new DomainError(409, 'closed', `ร้านปิดแล้ว เปิดรับออเดอร์ ${clockText(s.open_minute)}–${clockText(s.close_minute)} น.`)
 export const tooManyUnpaid = () =>
   new DomainError(409, 'too_many_unpaid', 'คุณมีออเดอร์ที่รอชำระเงินอยู่แล้ว กรุณาชำระหรือยกเลิกก่อนสั่งใหม่')
+export const tooManyWaiting = () =>
+  new DomainError(409, 'too_many_waiting', `คุณมี ${MAX_WAITING} คิวที่ร้านยังไม่กดรับ รอร้านกดรับก่อนแล้วค่อยสั่งเพิ่ม`)
 export const notFound = () => new DomainError(404, 'not_found', 'ไม่พบรายการ')
 export const invalidTransition = () =>
   new DomainError(409, 'invalid_transition', 'เปลี่ยนสถานะนี้ไม่ได้แล้ว (อาจมีคนเปลี่ยนไปก่อน)')
@@ -112,7 +114,9 @@ export function withinHours(s: Settings, now: number): boolean {
 export const MAX_LINES = 30
 export const MAX_QTY = 20
 export const MAX_NOTE = 200
-export const MAX_UNPAID = 2 // PromptPay orders one customer may have waiting; each holds dishes
+// Each order holds dishes, so one customer cannot use up the day's food before anyone in the shop looks.
+export const MAX_UNPAID = 2 // PromptPay orders waiting for the transfer
+export const MAX_WAITING = 3 // orders the shop has not accepted yet
 
 export interface CartLine {
   menu_item_id: number
