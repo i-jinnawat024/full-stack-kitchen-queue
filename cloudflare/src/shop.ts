@@ -3,11 +3,11 @@
 import { DurableObject } from 'cloudflare:workers'
 import { loadConfig, type Env } from './config'
 import { DomainError } from './domain'
-import { backoffMs, isRetryable, push } from './line'
+import { backoffMs, isReachable, isRetryable, push } from './line'
 import { Store, type Notification } from './store'
 
 const MAX_ATTEMPTS = 5
-const PUSHES_PER_ALARM = 20 // the free plan allows 50 outgoing requests per run; the rest go in the next one
+const PUSHES_PER_ALARM = 20 // two requests each, and the free plan allows 50 per run; the rest go in the next one
 
 /** What the Worker may ask for. */
 export type ShopMethod =
@@ -91,7 +91,11 @@ export class Shop extends DurableObject<Env> {
     try {
       if (token) await push(token, n.line_user_id, n.id, n.message)
       else console.log(`LINE message (no token, not sent) to ${n.line_user_id}: ${n.message}`)
-      this.store.notificationSent(n.id)
+      if (!token || (await isReachable(token, n.line_user_id))) this.store.notificationSent(n.id)
+      else {
+        console.warn(`push ${n.id} cannot arrive: blocked, or not a friend of the shop's LINE account`)
+        this.store.notificationFailed(n.id, 'blocked or not a friend', null)
+      }
     } catch (e) {
       const again = isRetryable(e) && n.attempts < MAX_ATTEMPTS
       console.warn(`push ${n.id} failed, attempt ${n.attempts}, will retry: ${again}`, String(e))

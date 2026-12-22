@@ -1,4 +1,6 @@
-import { promptPayPayload } from './promptpay'
+// With its extension, because scripts/deploy.mjs loads this file with plain Node.
+import { promptPayPayload } from './promptpay.ts'
+import type { SessionKind } from './auth'
 import type { Shop } from './shop'
 
 export interface Env {
@@ -22,7 +24,7 @@ export interface Config {
   dev: boolean // accepts X-Dev-User instead of a LINE login; only ever on localhost (see index.ts)
   shopPin: string
   ownerPin: string // for changing the menu; staff only get the shop PIN
-  sessionSecret: string
+  sessionKeys: Record<SessionKind, string> // sign the logins; each holds its PIN, so a new PIN logs everyone out
   channelSecret: string // proves a webhook came from LINE
   accessToken: string // for sending LINE messages; empty = only log them (dev)
   loginChannelId: string
@@ -36,16 +38,20 @@ export interface Config {
 /** How long a PromptPay order may wait for the transfer. */
 export const PAY_WITHIN_MS = 15 * 60_000
 
+/** Also run by the deploy script, so a wrong value is found before it can close the shop. */
 export function loadConfig(raw: Env): Config {
   // Pasted values may carry a stray space.
   const env = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, typeof v === 'string' ? v.trim() : v])) as Env
   const dev = env.DEV_AUTH === 'true'
   const minutes = Number(env.SHOP_ALERT_MINUTES || 3)
+  const shopPin = env.SHOP_PIN || (dev ? '1234' : '')
+  const ownerPin = env.OWNER_PIN || (dev ? '123456' : '')
+  const secret = env.SESSION_SECRET || (dev ? 'local-development-only-not-a-secret' : '')
   const c: Config = {
     dev,
-    shopPin: env.SHOP_PIN || (dev ? '1234' : ''),
-    ownerPin: env.OWNER_PIN || (dev ? '123456' : ''),
-    sessionSecret: env.SESSION_SECRET || (dev ? 'local-development-only-not-a-secret' : ''),
+    shopPin,
+    ownerPin,
+    sessionKeys: { shop: `${secret}:${shopPin}`, owner: `${secret}:${ownerPin}` },
     channelSecret: env.LINE_CHANNEL_SECRET ?? '',
     accessToken: env.LINE_CHANNEL_ACCESS_TOKEN ?? '',
     loginChannelId: env.LINE_LOGIN_CHANNEL_ID ?? '',
@@ -71,9 +77,9 @@ export function loadConfig(raw: Env): Config {
     need(c.accessToken, 'LINE_CHANNEL_ACCESS_TOKEN')
     need(c.loginChannelId, 'LINE_LOGIN_CHANNEL_ID')
     need(env.LIFF_ID, 'LIFF_ID')
-    need(c.shopPin.length >= 8, 'SHOP_PIN (at least 8 characters: it can confirm payments)')
-    need(c.ownerPin.length >= 6 && c.ownerPin !== c.shopPin, 'OWNER_PIN (at least 6 characters, different from SHOP_PIN)')
-    need(c.sessionSecret.length >= 32, 'SESSION_SECRET (at least 32 characters)')
+    need(shopPin.length >= 8, 'SHOP_PIN (at least 8 characters: it can confirm payments)')
+    need(ownerPin.length >= 6 && ownerPin !== shopPin, 'OWNER_PIN (at least 6 characters, different from SHOP_PIN)')
+    need(secret.length >= 32, 'SESSION_SECRET (at least 32 characters)')
   }
   return c
 }

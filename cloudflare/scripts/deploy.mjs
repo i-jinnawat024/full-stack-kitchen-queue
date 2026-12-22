@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseEnv } from 'node:util'
+import { loadConfig } from '../src/config.ts'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const die = (msg) => {
@@ -28,9 +29,9 @@ const { SHOP_NAME, DEV_AUTH, ...forWorker } = secrets
 if (DEV_AUTH) die('DEV_AUTH lets anyone in; take it out of secrets.env')
 // The number in the samples: customers would pay a stranger.
 if (secrets.PROMPTPAY_ID?.replace(/[- ]/g, '') === '0812345678') die('PROMPTPAY_ID is the sample number; put in the shop\'s own, or leave it empty')
-const missing = ['LINE_CHANNEL_SECRET', 'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_LOGIN_CHANNEL_ID', 'LIFF_ID', 'SHOP_PIN', 'OWNER_PIN', 'SESSION_SECRET']
-  .filter((k) => !secrets[k])
-if (missing.length) die(`empty in cloudflare/secrets.env: ${missing.join(', ')}`)
+// The same check the Worker makes, before anything changes: it would refuse to open the shop.
+const { problems } = loadConfig(forWorker)
+if (problems.length) die(`fix these in cloudflare/secrets.env; nothing was changed:\n  ${problems.join('\n  ')}`)
 
 run('npx', ['tsc', '--noEmit'])
 run('npx', ['vitest', 'run'])

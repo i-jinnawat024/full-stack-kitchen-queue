@@ -9,6 +9,10 @@ Internet ──443──> Caddy (HTTPS) ──> app (Go + web) ──> Postgres
                        Prometheus ────┘ (:9090, internal)  └── backup (pg_dump daily ──> off-site bucket)
 ```
 
+> **Old version.** The current `web/` does not work with this Go server: customers could not order.
+> The shop runs from [`cloudflare/`](../../cloudflare/README.md). To use this one, start from commit `5d9b7fc`,
+> the last where both match; its `publish-image` workflow runs on pushes to `main`, today's only by hand.
+
 ## 1. One-time setup
 
 **a. Publish an image** (from your laptop, once; afterwards CI does it on every push to `main`)

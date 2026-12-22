@@ -128,6 +128,19 @@ describe('sessions', () => {
   })
 })
 
+it('a deploy with a wrong setting is refused by name', () => {
+  const good: Env = {
+    LINE_CHANNEL_SECRET: 's', LINE_CHANNEL_ACCESS_TOKEN: 't', LINE_LOGIN_CHANNEL_ID: '1', LIFF_ID: '1-a',
+    SHOP_PIN: 'abcdefgh', OWNER_PIN: 'hgfedcba', SESSION_SECRET: 'x'.repeat(32),
+  } as Env
+  const problems = (over: Partial<Env>) => loadConfig({ ...good, ...over }).problems.map((p) => p.split(' ')[0])
+  expect(problems({})).toEqual([])
+  expect(problems({ SHOP_ALERT_LINE_USER_IDS: '@myname', SHOP_ALERT_MINUTES: 'soon', PROMPTPAY_ID: '12' }))
+    .toEqual(['SHOP_ALERT_MINUTES', 'SHOP_ALERT_LINE_USER_IDS', 'PROMPTPAY_ID'])
+  expect(problems({ SHOP_PIN: 'short', OWNER_PIN: 'short', SESSION_SECRET: '', LIFF_ID: ' ' }))
+    .toEqual(['LIFF_ID', 'SHOP_PIN', 'OWNER_PIN', 'SESSION_SECRET'])
+})
+
 describe('who a wrong PIN is charged to', () => {
   const key = (ip: string) => clientKey(new Request('http://x', { headers: { 'CF-Connecting-IP': ip } }))
   it.each([

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { READY_DELAY_MS, type Actor, type Status } from '../src/domain'
+import { MAX_WAITING, type Actor, type Status } from '../src/domain'
 import type { Order, Store } from '../src/store'
 import { at, codeOf, dish, inShop, line, MINUTE, newOrder, newShop } from './helpers'
 
@@ -95,6 +95,17 @@ describe('status changes', () => {
       expect(sold(s, id)).toBe(0)
       place(s, 'UB', 'b-2', [line(id, 1)])
     }))
+  it('give dishes back to the day they were ordered', () =>
+    inShop((s, shop) => {
+      const id = dish(s, { daily_limit: 5 })
+      const old = place(s, 'UA', 'a-1', [line(id, 2)])
+      shop.clock = () => at(24 + 11)
+      place(s, 'UB', 'b-1', [line(id, 3)])
+      s.transition(old.id, 'CANCELLED', SHOP)
+      expect(sold(s, id)).toBe(3) // today's sales are not touched
+      shop.clock = () => at(12)
+      expect(sold(s, id)).toBe(0)
+    }))
   it('are refused for someone else\'s order, as if it did not exist', () =>
     inShop((s) => {
       const o = place(s, 'UA', 'a-1', [line(dish(s), 1)])
@@ -108,7 +119,9 @@ describe('status changes', () => {
       s.transition(o.id, 'PREPARING', SHOP)
       expect(s.transition(o.id, 'READY', SHOP).ready_notice).toBe('PENDING')
       expect(s.takeNotifications(10)).toEqual([])
-      shop.clock = () => at(11) + READY_DELAY_MS
+      shop.clock = () => at(11) + 7_999
+      expect(s.takeNotifications(10)).toEqual([])
+      shop.clock = () => at(11) + 8_000
       expect(s.takeNotifications(10)).toMatchObject([{ line_user_id: 'UA', attempts: 1 }])
       expect(s.takeNotifications(10)).toEqual([]) // being sent right now
     }))
@@ -164,10 +177,10 @@ describe('unseen orders', () => {
     inShop((s, shop, state) => {
       const id = dish(s)
       const missed = [place(s, 'U1', 'k-1', [line(id, 1)]), place(s, 'U1', 'k-2', [line(id, 1)])]
-      s.markSeen(place(s, 'U1', 'k-3', [line(id, 1)]).id)
-      s.transition(place(s, 'U1', 'k-4', [line(id, 1)]).id, 'CANCELLED', customer('U1'))
+      s.markSeen(place(s, 'U2', 'k-3', [line(id, 1)]).id)
+      s.transition(place(s, 'U2', 'k-4', [line(id, 1)]).id, 'CANCELLED', customer('U2'))
       shop.clock = () => at(11, 2)
-      const fresh = place(s, 'U1', 'k-5', [line(id, 1)])
+      const fresh = place(s, 'U3', 'k-5', [line(id, 1)])
       expect(s.alertUnseen(3 * MINUTE, ['O1', 'O2'])).toBe(0)
       expect(s.nextDue(3 * MINUTE, true)).toBe(at(11, 3))
       shop.clock = () => at(11, 3)
@@ -180,6 +193,19 @@ describe('unseen orders', () => {
       }
     }))
 })
+
+it('a customer may have three orders waiting for the shop to accept', () =>
+  inShop((s) => {
+    const id = dish(s, { daily_limit: 100 })
+    const all = Array.from({ length: MAX_WAITING }, (_, i) => place(s, 'UA', `a-${i}`, [line(id, 1)]))
+    expect(all).toHaveLength(3)
+    expect(codeOf(() => place(s, 'UA', 'a-more', [line(id, 1)]))).toBe('too_many_waiting')
+    expect(sold(s, id)).toBe(3)
+    expect(s.createOrder(newOrder('UA', 'a-0', [line(id, 1)])).created).toBe(false) // a retry still gets its order back
+    place(s, 'UB', 'b-1', [line(id, 1)])
+    s.transition(all[0].id, 'PREPARING', SHOP)
+    place(s, 'UA', 'a-more', [line(id, 1)])
+  }))
 
 describe('PromptPay', () => {
   const pay = { payment: 'promptpay' as const }

@@ -27,6 +27,27 @@ const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().
 const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
   JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
 
+// The key of a cart that may have become an order, kept when the page is closed.
+const KEY = 'cart-key'
+let memory = '' // for browsers with storage switched off
+const cartKey = {
+  get: () => {
+    try {
+      return localStorage.getItem(KEY) ?? memory
+    } catch {
+      return memory
+    }
+  },
+  set: (key: string) => {
+    memory = key
+    try {
+      localStorage.setItem(KEY, key)
+    } catch {
+      // kept in memory only
+    }
+  },
+}
+
 export default function CustomerPage() {
   const [session, setSession] = useState<Session | null>(null)
   const [menu, setMenu] = useState<MenuItem[]>([])
@@ -44,11 +65,10 @@ export default function CustomerPage() {
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
-  // One key per cart, until the server says that cart became an order. The key
-  // stays even when the customer edits the cart after a failed try: that try may
-  // have reached the shop, and then the same key gets that order back instead of
-  // making a second one.
-  const cartKey = useRef('')
+  // One key per cart (cartKey), until the server says that cart became an order.
+  // It stays even when the customer edits the cart after a failed try, or opens
+  // the page again: that try may have reached the shop, and then the same key
+  // gets that order back instead of making a second one.
   const [unsure, setUnsure] = useState(false) // a try got no clear answer
 
   const loadMenu = useCallback(async () => {
@@ -63,19 +83,43 @@ export default function CustomerPage() {
     )
   }, [])
   const loadShop = useCallback(async () => setShop(await api.status()), [])
+  const asked = useRef(0) // numbers each request for the orders
+  const shown = useRef(0) // the one on screen
   const loadOrders = useCallback(async () => {
+    const seq = ++asked.current
     const { orders } = await api.myOrders()
+    if (seq < shown.current) return // older than what is on screen
+    shown.current = seq
     setOrders(orders)
     setNow(Date.now())
   }, [])
 
+  // Nothing can be ordered before the first load worked: without the list of
+  // orders, someone whose order did arrive would not know and order again.
   useEffect(() => {
-    initCustomerAuth()
-      .then(async (s) => {
-        setSession(s)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stopped = false
+    let wait = 2_000
+    const start = async () => {
+      try {
+        const s = await initCustomerAuth()
         await Promise.all([loadMenu(), loadOrders(), loadShop()])
-      })
-      .catch((e) => setError(errorText(e)))
+        if (stopped) return
+        setError('')
+        setSession(s)
+      } catch (e) {
+        if (stopped) return
+        const again = !(e instanceof ApiError && e.status === 401) // only opening it from LINE again helps then
+        setError(`${errorText(e)}${again ? ' กำลังลองใหม่…' : ''}`)
+        if (again) timer = setTimeout(start, wait)
+        wait = Math.min(wait * 2, 30_000)
+      }
+    }
+    start()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [loadMenu, loadOrders, loadShop])
 
   // Poll while an order is open. Not more often: every poll counts against the
@@ -91,12 +135,12 @@ export default function CustomerPage() {
       if (document.visibilityState === 'visible') loadShop().catch(() => {})
     }
     document.addEventListener('visibilitychange', back)
-    const t = waiting ? setInterval(refresh, 15_000) : undefined
+    const t = waiting || unsure ? setInterval(refresh, 15_000) : undefined
     return () => {
       document.removeEventListener('visibilitychange', back)
       clearInterval(t)
     }
-  }, [session, waiting, loadOrders, loadShop])
+  }, [session, waiting, unsure, loadOrders, loadShop])
 
   useEffect(() => {
     if (waiting) isFriend().then(setFriend)
@@ -116,6 +160,7 @@ export default function CustomerPage() {
     )
   }
   function changeQty(key: string, delta: number) {
+    if (submitting) return // what is being sent must stay what is on screen
     setCart((c) => c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0))
   }
   function go(v: typeof view) {
@@ -128,23 +173,25 @@ export default function CustomerPage() {
   const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
   /** The cart became this order, so it is done with. */
   function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
-    cartKey.current = ''
+    cartKey.set('')
     setUnsure(false)
     setCart([])
     setNote('')
     go('home')
-    if (contents(o) !== contents(wanted)) {
+    if (wanted.items.length > 0 && contents(o) !== contents(wanted)) {
       setError(`ออเดอร์ก่อนที่คุณแก้ถึงร้านไปแล้ว เป็นคิว ${o.order_no} ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ตรวจรายการในบิล`)
     }
   }
   // A try without an answer did reach the shop: its order shows up in the list.
   useEffect(() => {
-    const o = !submitting && cartKey.current && orders.find((o) => o.idempotency_key === cartKey.current)
+    const key = cartKey.get()
+    const o = !submitting && key && orders.find((o) => o.idempotency_key === key)
     if (o) ordered(o, inCart())
   }, [orders, submitting]) // the cart is read as it is at that moment
 
   async function submit() {
-    cartKey.current ||= crypto.randomUUID()
+    const key = cartKey.get() || crypto.randomUUID()
+    cartKey.set(key)
     const sent = inCart()
     setError('')
     setSubmitting(true)
@@ -154,8 +201,9 @@ export default function CustomerPage() {
         sent.note,
         sent.payment_method,
         total,
-        cartKey.current,
+        key,
       )
+      shown.current = ++asked.current // a list asked for before this does not have the new order
       setOrders((list) => [created, ...list.filter((o) => o.id !== created.id)])
       ordered(created, sent)
       // The order is in. A failed refresh here must not read as a failed order.
@@ -170,7 +218,7 @@ export default function CustomerPage() {
         loadOrders().catch(() => {})
       } else {
         // These come after the server looked for an order with this key, so there is none.
-        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid'].includes(e.code)) setUnsure(false)
+        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid', 'too_many_waiting'].includes(e.code)) setUnsure(false)
         setError(e.message)
         if (['sold_out', 'price_changed', 'invalid'].includes(e.code)) loadMenu().catch(() => {})
         if (e.code === 'closed') loadShop().catch(() => {})
@@ -224,7 +272,7 @@ export default function CustomerPage() {
     return (
       <main className="customer">
         <header className="sign">
-          <button className="round" onClick={() => go('home')} aria-label="กลับไปเมนู">
+          <button className="round" disabled={submitting} onClick={() => go('home')} aria-label="กลับไปเมนู">
             ‹
           </button>
           <h1>ตรวจก่อนสั่ง</h1>
@@ -241,7 +289,7 @@ export default function CustomerPage() {
             </div>
           ))}
           {cart.length === 0 && <p>ยังไม่มีอาหารในบิล</p>}
-          <button className="text" onClick={() => go('home')}>
+          <button className="text" disabled={submitting} onClick={() => go('home')}>
             เลือกเมนูเพิ่ม
           </button>
 
@@ -252,9 +300,8 @@ export default function CustomerPage() {
               maxLength={200}
               rows={2}
               placeholder="เช่น ขอช้อนส้อม แยกน้ำซุป"
-              onChange={(e) => {
-                setNote(e.target.value)
-              }}
+              disabled={submitting}
+              onChange={(e) => setNote(e.target.value)}
             />
           </label>
 
@@ -272,9 +319,8 @@ export default function CustomerPage() {
                     type="radio"
                     name="payment"
                     checked={payment === m}
-                    onChange={() => {
-                      setMethod(m)
-                    }}
+                    disabled={submitting}
+                    onChange={() => setMethod(m)}
                   />
                   <span>
                     <strong>{title}</strong>

@@ -58,6 +58,24 @@ export async function push(token: string, to: string, retryKey: string, text: st
   }
 }
 
+/**
+ * Whether a message to this user arrives. A push to someone who blocked the
+ * shop or never added it as a friend is answered 200 all the same; only the
+ * profile request says 404 for them. Any other trouble proves nothing: true.
+ */
+export async function isReachable(token: string, userId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${API}/v2/bot/profile/${userId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+    })
+    await res.body?.cancel()
+    return res.status !== 404
+  } catch {
+    return true
+  }
+}
+
 const verified = new Map<string, { userId: string; until: number }>()
 
 /**

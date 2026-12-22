@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, type Order, type ShopStatus, type Status } from './api'
+import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopStatus, type Status } from './api'
 import MenuAdmin from './MenuAdmin'
 import { Confirm, Lines, Switch, type Question } from './ui'
 
@@ -395,6 +395,8 @@ export default function ShopPage() {
                 <article key={o.id} className="pickup">
                   <strong className="no">{o.order_no}</strong>
                   <div>
+                    {oldOrderDate(o, now) && <span className="urgent">ค้างจาก {oldOrderDate(o, now)}</span>}
+                    <span className="soft">{o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}</span>
                     <span>{o.payment_method === 'cash' ? `เก็บเงิน ${baht(o.total_satang)}` : 'จ่ายแล้ว'}</span>
                     <Notice order={o} />
                   </div>
@@ -429,7 +431,7 @@ function Ticket({ order: o, now, onCancel, children }: { order: Order; now: numb
     <article className={`ticket ${isNew(o) ? 'new' : ''}`}>
       <header>
         <strong className="no">{o.order_no}</strong>
-        <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>
+        <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{oldOrderDate(o, now) ? `ค้างจาก ${oldOrderDate(o, now)}` : waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>
       </header>
       <Lines items={o.items} />
       {o.note && <p className="note">{o.note}</p>}

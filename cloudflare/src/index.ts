@@ -132,9 +132,9 @@ async function customerId({ req, cfg }: Ctx): Promise<string> {
 
 const nowSec = () => Math.floor(Date.now() / 1000)
 const left = ({ req, cfg }: Ctx, kind: SessionKind) =>
-  sessionLeft(cfg.sessionSecret, kind, cookieOf(req, `${kind}_session`), nowSec())
+  sessionLeft(cfg.sessionKeys[kind], kind, cookieOf(req, `${kind}_session`), nowSec())
 const startSession = (c: Ctx, kind: SessionKind, ttl: number) =>
-  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionSecret, kind, nowSec() + ttl), ttl))
+  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionKeys[kind], kind, nowSec() + ttl), ttl))
 
 const staff = (h: Handler): Handler => async (c) => {
   const secs = left(c, 'shop')
