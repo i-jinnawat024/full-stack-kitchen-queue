@@ -6,6 +6,7 @@ const LIFF_ID = import.meta.env.VITE_LIFF_ID as string | undefined
 export interface Session {
   mode: 'liff' | 'dev'
   name: string
+  user: string // tells customers who share a browser apart
 }
 
 /**
@@ -21,7 +22,7 @@ export async function initCustomerAuth(): Promise<Session> {
     if (fromUrl) sessionStorage.setItem('devUser', fromUrl)
     const user = sessionStorage.getItem('devUser') ?? 'dev-user'
     setAuthHeaders(async () => ({ 'X-Dev-User': user }))
-    return { mode: 'dev', name: user }
+    return { mode: 'dev', name: user, user }
   }
 
   await liff.init({ liffId: LIFF_ID })
@@ -30,19 +31,46 @@ export async function initCustomerAuth(): Promise<Session> {
     return new Promise(() => {}) // the page is navigating away
   }
   let leaving: Promise<never> | undefined
+  const tooOld = tokenCheck()
   setAuthHeaders(async () => {
     // ID tokens expire after an hour. Log in again a minute before that, rather
     // than letting a request fail halfway through ordering. The cart is kept.
-    const decoded = liff.getDecodedIDToken()
-    if (!leaving && decoded?.exp && decoded.exp * 1000 < Date.now() + 60_000) leaving = loginAgain()
+    if (!leaving && tooOld()) leaving = loginAgain()
     if (leaving) await leaving
     return { Authorization: `Bearer ${liff.getIDToken()}` }
   })
-  return { mode: 'liff', name: liff.getDecodedIDToken()?.name ?? '' }
+  const me = liff.getDecodedIDToken()
+  return { mode: 'liff', name: me?.name ?? '', user: me?.sub ?? '' }
+}
+
+const RENEWED = 'login-renewed' // when this window last left for a new login
+
+/**
+ * Tells whether the token needs renewing. Right after a new login the token is
+ * fresh, whatever this phone's clock says: with a clock that runs ahead, going
+ * by the clock would renew it again and again without end.
+ */
+function tokenCheck(): () => boolean {
+  let fresh = false
+  try {
+    fresh = Math.abs(Date.now() - Number(sessionStorage.getItem(RENEWED))) < 5 * 60_000
+  } catch {
+    // storage is switched off
+  }
+  if (fresh) return () => performance.now() > 50 * 60_000 // the age of this page
+  return () => {
+    const exp = liff.getDecodedIDToken()?.exp
+    return !!exp && exp * 1000 < Date.now() + 60_000
+  }
 }
 
 /** Leaves the page for a new login. Fails if the page is still here after a while. */
 function loginAgain(): Promise<never> {
+  try {
+    sessionStorage.setItem(RENEWED, String(Date.now()))
+  } catch {
+    // storage is switched off
+  }
   liff.logout()
   // Inside LINE, login() is not allowed: init() logs in by itself when the page loads.
   if (liff.isInClient()) location.reload()
