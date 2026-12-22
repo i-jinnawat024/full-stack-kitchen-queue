@@ -22,41 +22,83 @@ export interface SavedCart {
   method: PaymentMethod
   sent: boolean // may have reached the shop: a try had no clear answer yet
 }
+type Stored = SavedCart & { at: number }
 
-const NAME = 'cart'
+// One entry per cart, so that windows with different carts leave each other
+// alone: "cart:v1:<customer>:<cart key>". Raise the version when SavedCart
+// changes; entries of another version are deleted, not read.
+const ALL = 'cart:'
+const VERSION = `${ALL}v1:`
+const name = (user: string, key: string) => `${VERSION}${user}:${key}`
+
 // After this it is another meal. Its order, if there is one, is in the list.
 const KEEP_MS = 6 * 60 * 60_000
 
-export const emptyCart = (): SavedCart => ({ key: crypto.randomUUID(), lines: [], note: '', method: 'cash', sent: false })
-
-// This window's own copy comes first. The shared one is for a page that was
-// closed; another window may have put its own cart there since.
+// This window's own copy comes first. The shared one is for a page that was closed.
 const stores = [() => sessionStorage, () => localStorage]
 
-function read(store: () => Storage): SavedCart | null {
+// Not crypto.randomUUID: phones from before 2022 may not have it.
+export const newCartKey = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+const emptyCart = (): SavedCart => ({ key: newCartKey(), lines: [], note: '', method: 'cash', sent: false })
+
+function read(store: Storage, entry: string): Stored | null {
   try {
-    const c = JSON.parse(store().getItem(NAME) ?? 'null') as (SavedCart & { at: number }) | null
-    return c && c.key && Array.isArray(c.lines) && Date.now() - c.at < KEEP_MS ? c : null
+    const c = JSON.parse(store.getItem(entry) ?? 'null') as Stored | null
+    return entry.startsWith(VERSION) && c && Array.isArray(c.lines) && Date.now() - c.at < KEEP_MS ? c : null
   } catch {
-    return null // storage is switched off in this browser, or not ours
+    return null
   }
 }
 
-export const loadCart = (): SavedCart => read(stores[0]) ?? read(stores[1]) ?? emptyCart()
+/** This customer's cart in one store, after deleting what is too old for anyone. */
+function newest(store: Storage, user: string): SavedCart | null {
+  const found: Stored[] = []
+  for (const entry of Object.keys(store).filter((k) => k.startsWith(ALL))) {
+    const c = read(store, entry)
+    if (!c) store.removeItem(entry)
+    else if (entry === name(user, c.key)) found.push(c)
+  }
+  // One that may be an order already matters most, then one with food in it.
+  const rank = (c: Stored) => (c.sent ? 2 : c.lines.length > 0 ? 1 : 0)
+  return found.sort((a, b) => rank(b) - rank(a) || b.at - a.at)[0] ?? null
+}
 
-/** Keeps the cart, unless it is empty and was never sent. */
-export function saveCart(cart: SavedCart) {
-  if (cart.lines.length === 0 && !cart.sent) return dropCart(cart.key)
+export function loadCart(user: string): SavedCart {
   for (const store of stores) {
     try {
-      store().setItem(NAME, JSON.stringify({ ...cart, at: Date.now() }))
+      const c = newest(store(), user)
+      if (c) return c
+    } catch {
+      // storage is switched off in this browser
+    }
+  }
+  return emptyCart()
+}
+
+/**
+ * Keeps the cart. Also one that was emptied: its key may have been sent, from
+ * here or from another window with the same cart, and must be used again.
+ */
+export function saveCart(user: string, cart: SavedCart) {
+  for (const store of stores) {
+    try {
+      const entry = name(user, cart.key)
+      if (cart.lines.length === 0 && !store().getItem(entry)) continue
+      store().setItem(entry, JSON.stringify({ ...cart, at: Date.now() }))
     } catch {
       // kept on screen only
     }
   }
 }
 
-/** Forgets this cart, but not one that another window put there. */
-export function dropCart(key: string) {
-  for (const store of stores) if (read(store)?.key === key) store().removeItem(NAME)
+/** Forgets a cart that became an order. */
+export function dropCart(user: string, key: string) {
+  for (const store of stores) {
+    try {
+      store().removeItem(name(user, key))
+    } catch {
+      // nothing was kept
+    }
+  }
 }

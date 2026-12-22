@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { api, ApiError, baht, errorText, hoursText, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
-import { dropCart, emptyCart, loadCart, saveCart, type CartEntry } from './cart'
+import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
@@ -22,13 +22,47 @@ const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().
 const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
   JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
 
+/** Runs a first load again and again until it works. Returns what to tell the customer meanwhile. */
+function useUntilItWorks(load: () => Promise<void>): string {
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stopped = false
+    let wait = 2_000
+    const go = async () => {
+      try {
+        await load()
+      } catch (e) {
+        if (stopped) return
+        const again = !(e instanceof ApiError && e.status === 401) // only opening it from LINE again helps then
+        setError(`${errorText(e)}${again ? ' กำลังลองใหม่…' : ''}`)
+        if (again) timer = setTimeout(go, wait)
+        wait = Math.min(wait * 2, 30_000)
+      }
+    }
+    go()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [load])
+  return error
+}
+
 export default function CustomerPage() {
   const [session, setSession] = useState<Session | null>(null)
+  const error = useUntilItWorks(useCallback(async () => setSession(await initCustomerAuth()), []))
+  // The saved cart belongs to a customer, so the page starts once we know who it is.
+  return session ? <Ordering session={session} /> : <div className="blank">{error || 'กำลังโหลด…'}</div>
+}
+
+function Ordering({ session }: { session: Session }) {
+  const [ready, setReady] = useState(false) // the first load worked
   const [menu, setMenu] = useState<MenuItem[]>([])
   const [shop, setShop] = useState<Status | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
   const [now, setNow] = useState(() => Date.now()) // moves with each poll of the orders
-  const [saved] = useState(loadCart) // from before a reload, a new login or closing the page
+  const [saved] = useState(() => loadCart(session.user)) // from before a reload, a new login or closing the page
   const [cartKey, setCartKey] = useState(saved.key)
   const [cart, setCart] = useState<CartEntry[]>(saved.lines)
   const [note, setNote] = useState(saved.note)
@@ -47,64 +81,41 @@ export default function CustomerPage() {
   // gets that order back instead of making a second one.
   const [unsure, setUnsure] = useState(saved.sent) // a try got no clear answer
   const sent = unsure || submitting
-  useEffect(() => saveCart({ key: cartKey, lines: cart, note, method, sent }), [cartKey, cart, note, method, sent])
+  useEffect(() => saveCart(session.user, { key: cartKey, lines: cart, note, method, sent }), [session, cartKey, cart, note, method, sent])
 
-  const loadMenu = useCallback(async () => {
-    const { items } = await api.menu()
-    setMenu(items)
-    // The owner may have changed prices or removed dishes since these were added.
-    setCart((c) =>
-      c.flatMap((l) => {
-        const item = items.find((m) => m.id === l.item.id)
-        return item && l.options.every((o) => item.options.includes(o)) ? [{ ...l, item }] : []
-      }),
-    )
-  }, [])
+  const loadMenu = useCallback(async () => setMenu((await api.menu()).items), [])
   const loadShop = useCallback(async () => setShop(await api.status()), [])
   const asked = useRef(0) // numbers each request for the orders
   const shown = useRef(0) // the one on screen
   const loadOrders = useCallback(async () => {
     const seq = ++asked.current
     const { orders } = await api.myOrders()
-    if (seq < shown.current) return // older than what is on screen
+    if (seq < shown.current) return orders // older than what is on screen
     shown.current = seq
     setOrders(orders)
     setNow(Date.now())
+    return orders
   }, [])
 
   // Nothing can be ordered before the first load worked: without the list of
   // orders, someone whose order did arrive would not know and order again.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let stopped = false
-    let wait = 2_000
-    const start = async () => {
-      try {
-        const s = await initCustomerAuth()
-        await Promise.all([loadMenu(), loadOrders(), loadShop()])
-        if (stopped) return
-        setError('')
-        setSession(s)
-      } catch (e) {
-        if (stopped) return
-        const again = !(e instanceof ApiError && e.status === 401) // only opening it from LINE again helps then
-        setError(`${errorText(e)}${again ? ' กำลังลองใหม่…' : ''}`)
-        if (again) timer = setTimeout(start, wait)
-        wait = Math.min(wait * 2, 30_000)
-      }
+  const start = useCallback(async () => {
+    const [, mine] = await Promise.all([loadMenu(), loadOrders(), loadShop()])
+    if (saved.sent && saved.lines.length > 0 && !mine.some((o) => o.idempotency_key === saved.key)) {
+      // The page was reloaded in the middle of ordering. Say so, or they wait for food nobody makes.
+      setError('ออเดอร์ล่าสุดยังไม่ถึงร้าน ตรวจตะกร้าแล้วกดสั่งอีกครั้ง ระบบจะไม่สั่งซ้ำ')
+      setView('cart')
     }
-    start()
-    return () => {
-      stopped = true
-      clearTimeout(timer)
-    }
-  }, [loadMenu, loadOrders, loadShop])
+    setReady(true)
+  }, [loadMenu, loadOrders, loadShop, saved])
+  const loadError = useUntilItWorks(start)
 
   // Poll while an order is open. Not more often: every poll counts against the
   // free plan's daily requests, and LINE tells them when it is ready anyway.
   const waiting = orders.some((o) => OPEN.includes(o.status))
+  const missing = unsure && cart.length > 0
   useEffect(() => {
-    if (!session) return
+    if (!ready) return
     const refresh = () => {
       if (document.visibilityState === 'visible') loadOrders().catch(() => {})
     }
@@ -113,12 +124,12 @@ export default function CustomerPage() {
       if (document.visibilityState === 'visible') loadShop().catch(() => {})
     }
     document.addEventListener('visibilitychange', back)
-    const t = waiting || unsure ? setInterval(refresh, 15_000) : undefined
+    const t = waiting || missing ? setInterval(refresh, 15_000) : undefined
     return () => {
       document.removeEventListener('visibilitychange', back)
       clearInterval(t)
     }
-  }, [session, waiting, unsure, loadOrders, loadShop])
+  }, [ready, waiting, missing, loadOrders, loadShop])
 
   useEffect(() => {
     if (waiting) isFriend().then(setFriend)
@@ -154,23 +165,35 @@ export default function CustomerPage() {
     (['CANCELLED', 'EXPIRED'].includes(o.status) && !hidden.includes(o.id) && now - Date.parse(o.updated_at) < SHOW_ENDED_MS)
   /** The cart became this order, so it is done with. */
   function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
-    dropCart(cartKey)
-    setCartKey(emptyCart().key)
+    dropCart(session.user, cartKey)
+    setCartKey(newCartKey())
     setUnsure(false)
     setCart([])
     setNote('')
     go('home')
-    if (wanted.items.length > 0 && contents(o) !== contents(wanted)) {
+    if (wanted.items.length === 0) return
+    const edited = contents(o) !== contents(wanted)
+    if (!onScreen(o)) {
+      setError(`ตะกร้านี้สั่งไปแล้ว เป็นคิว ${o.order_no} ซึ่งจบไปแล้ว ${edited ? 'ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ' : ''}ถ้าจะสั่งอีก เลือกเมนูใหม่ได้เลย`)
+    } else if (edited) {
       setError(`ออเดอร์ก่อนที่คุณแก้ถึงร้านไปแล้ว เป็นคิว ${o.order_no} ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ตรวจรายการในบิล`)
-    } else if (wanted.items.length > 0 && !onScreen(o)) {
-      setError(`อาหารในตะกร้านี้สั่งไปแล้ว เป็นคิว ${o.order_no} ซึ่งจบไปแล้ว ถ้าจะสั่งอีก เลือกเมนูใหม่ได้เลย`)
     }
   }
-  // A try without an answer did reach the shop: its order shows up in the list.
   useEffect(() => {
-    const o = session && !submitting && orders.find((o) => o.idempotency_key === cartKey)
-    if (o) ordered(o, inCart())
-  }, [session, orders, submitting]) // the cart is read as it is at that moment
+    if (!ready || submitting) return
+    // A try without an answer did reach the shop: its order shows up in the list.
+    const o = orders.find((o) => o.idempotency_key === cartKey)
+    if (o) return ordered(o, inCart())
+    // The shop may have changed or removed dishes since they were added.
+    const current = (l: CartEntry) => menu.find((m) => m.id === l.item.id && l.options.every((x) => m.options.includes(x)))
+    if (cart.every((l) => current(l) === l.item)) return
+    const gone = cart.filter((l) => !current(l)).map((l) => l.item.name)
+    setCart((c) => c.flatMap((l) => ((item) => (item ? [{ ...l, item }] : []))(current(l))))
+    if (gone.length > 0) {
+      const text = `เอาออกจากตะกร้าแล้ว เพราะตอนนี้ร้านไม่มีให้สั่งแบบที่เลือก: ${[...new Set(gone)].join(', ')}`
+      setError((e) => (e ? `${e} ${text}` : text))
+    }
+  }, [ready, orders, menu, submitting]) // the cart is read as it is at that moment
 
   async function submit() {
     const sent = inCart()
@@ -229,7 +252,7 @@ export default function CustomerPage() {
       run: () => cancel(o),
     })
 
-  if (!session || !shop) return <div className="blank">{error || 'กำลังโหลด…'}</div>
+  if (!ready || !shop) return <div className="blank">{loadError || 'กำลังโหลด…'}</div>
 
   // What the customer must act on (collect, pay) comes first.
   const urgency = (o: Order) => ['READY', 'PENDING_PAYMENT', 'PREPARING', 'CONFIRMED'].indexOf(o.status) + (OPEN.includes(o.status) ? 0 : 9)
