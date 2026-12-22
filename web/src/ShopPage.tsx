@@ -96,7 +96,7 @@ function useWakeLock(active: boolean) {
 }
 
 export default function ShopPage() {
-  const [authed, setAuthed] = useState<boolean | null>(null)
+  const [authed, setAuthed] = useState<boolean | null>(null) // null: not known yet
   const [tab, setTab] = useState<(typeof TABS)[number][0]>('kitchen')
   const [side, setSide] = useState<'cook' | 'ready'>('cook') // phones show one half at a time
   const [orders, setOrders] = useState<Order[]>([])
@@ -108,6 +108,7 @@ export default function ShopPage() {
   const [lastSync, setLastSync] = useState(() => Date.now())
   const busy = useRef(new Set<string>())
   const loadSeq = useRef(0)
+  const shownSeq = useRef(0)
   const soundOn = useSoundOn()
   const [muted, setMuted] = useMuted()
   useWakeLock(authed === true)
@@ -116,7 +117,10 @@ export default function ShopPage() {
     const seq = ++loadSeq.current
     try {
       const { orders } = await api.shopOrders()
-      if (seq !== loadSeq.current) return // a newer load is on its way; do not overwrite it with this older list
+      // Only an answer older than the list on screen is dropped. Waiting for the
+      // newest one would show nothing at all when answers take longer than the polling.
+      if (seq < shownSeq.current) return
+      shownSeq.current = seq
       setOrders(orders)
       setNow(Date.now()) // keep "minutes waiting" in step with the fresh list
       setLastSync(Date.now())
@@ -135,9 +139,14 @@ export default function ShopPage() {
     }
   }, [])
 
+  // Until the server has answered once, keep asking: a tablet that starts up
+  // before its Wi-Fi must still get to the board by itself.
   useEffect(() => {
+    if (authed !== null) return
     loadOrders()
-  }, [loadOrders])
+    const t = setInterval(loadOrders, 3_000)
+    return () => clearInterval(t)
+  }, [authed, loadOrders])
 
   // Live updates. The connection only says "something changed"; we always
   // reload the full list from the API, which is the source of truth. That
@@ -202,7 +211,7 @@ export default function ShopPage() {
     setError('')
     try {
       const updated = await action()
-      loadSeq.current++ // a list requested before this change is out of date
+      shownSeq.current = ++loadSeq.current // a list requested before this change is out of date
       setOrders((list) => list.map((x) => (x.id === o.id ? updated : x)))
     } catch (e) {
       setError(errorText(e))
@@ -241,8 +250,8 @@ export default function ShopPage() {
     }
   }
 
-  if (authed === null) return <div className="blank">กำลังโหลด…</div>
-  if (!authed) return <PinLogin onDone={loadOrders} />
+  if (authed === null) return <div className="blank">กำลังเชื่อมต่อ ถ้าค้างนานให้ตรวจอินเทอร์เน็ตของเครื่องนี้</div>
+  if (!authed) return <PinLogin onDone={() => setAuthed(null)} />
 
   const unpaid = orders.filter((o) => o.status === 'PENDING_PAYMENT' && o.seen_at)
   const cooking = orders.filter((o) => o.status === 'PREPARING')

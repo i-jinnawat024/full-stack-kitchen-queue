@@ -103,6 +103,7 @@ export interface OrderRow {
   status: Status
   total_satang: number
   note: string
+  idempotency_key: string
   payment_method: PaymentMethod
   pay_by: number | null
   paid_at: number | null
@@ -151,7 +152,7 @@ export interface Notification {
   attempts: number
 }
 
-const ORDER_COLUMNS = `id, order_no, line_user_id, status, total_satang, note, payment_method,
+const ORDER_COLUMNS = `id, order_no, line_user_id, status, total_satang, note, idempotency_key, payment_method,
   pay_by, paid_at, seen_at, created_at, updated_at,
   (SELECT n.status FROM notifications n WHERE n.order_id = orders.id AND n.about = 'READY'
    ORDER BY n.created_at DESC LIMIT 1) AS ready_notice`
@@ -191,10 +192,11 @@ export class Store {
   // ---- orders ----
 
   createOrder(input: CreateInput): { order: Order; created: boolean } {
-    checkCart(input.lines, input.note)
+    // First of all: a key that already made an order gets that order back, whatever else is sent now.
     const [seen] = this.rows<{ id: string }>(
       'SELECT id FROM orders WHERE line_user_id = ? AND idempotency_key = ?', input.userId, input.key)
     if (seen) return { order: this.getOrder(seen.id), created: false }
+    checkCart(input.lines, input.note)
     const id = this.tx(() => this.insertOrder(input))
     return { order: this.getOrder(id), created: true }
   }
@@ -292,7 +294,7 @@ export class Store {
            WHERE menu_item_id = x.item AND sale_date = ?`, id, o.sale_date)
       }
       if (o.status === 'READY') { // taken back, or already at the counter
-        this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND attempts = 0`, id)
+        this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND status = 'PENDING'`, id)
       }
       const msg = notificationFor(o, to, actor.kind)
       if (msg) this.notify(o.line_user_id, msg, { id, about: to }, to === 'READY' ? READY_DELAY_MS : 0)

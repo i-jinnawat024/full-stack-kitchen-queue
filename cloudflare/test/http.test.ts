@@ -66,7 +66,7 @@ describe('customers', () => {
     })
 
     const o = (await (await order('UA', 'key-1-xx', id)).json()) as Record<string, unknown>
-    expect(o).toMatchObject({ order_no: '001', created_at: iso(at(11)) })
+    expect(o).toMatchObject({ order_no: '001', idempotency_key: 'key-1-xx', created_at: iso(at(11)) })
     expect(Object.keys(o)).not.toContain('line_user_id')
     expect(Object.keys(o)).not.toContain('seen_at')
     expect(Object.keys(o)).not.toContain('ready_notice')
@@ -84,6 +84,7 @@ describe('customers', () => {
     const board = await (await api('/api/shop/orders', { cookie })).text()
     expect(board).toContain(o.id)
     expect(board).not.toContain('pay_qr')
+    expect(board).not.toContain('key-1-xx')
     await api(`/api/shop/orders/${o.id}`, { method: 'PATCH', cookie, body: { status: 'PREPARING' } })
     expect(await (await api(`/api/orders/${o.id}`, { user: 'UA' })).text()).not.toContain('pay_qr')
   })
@@ -110,6 +111,30 @@ describe('customers', () => {
     expect((await mine('forged')).status).toBe(401)
     expect([(await mine('genuine')).status, (await mine('genuine')).status]).toEqual([200, 200])
     expect(line).toHaveBeenCalledTimes(2) // the second "genuine" was remembered
+    line.mockRejectedValue(new Error('LINE is down'))
+    expect((await mine('someone-else')).status).toBe(503) // not 401: nobody said they are not a customer
+  })
+  it('cancel only their own order', async () => {
+    const id = await inShop((s) => dish(s))
+    const o = (await (await order('UA', 'key-1-xx', id)).json()) as Order
+    const cancel = async (user: string) => (await api(`/api/orders/${o.id}/cancel`, { method: 'POST', user })).status
+    expect(await cancel('UB')).toBe(404)
+    await inShop((s) => expect(s.getOrder(o.id).status).toBe('CONFIRMED'))
+    expect([await cancel('UA'), await cancel('UA')]).toEqual([200, 409])
+  })
+  it('pay the total they were shown, or nothing is ordered', async () => {
+    const id = await inShop((s) => dish(s))
+    expect(await errorCode(await order('UA', 'key-1-xx', id, 1, { expected_total_satang: 5900 }))).toBe('price_changed')
+    expect((await order('UA', 'key-1-xx', id, 1, { expected_total_satang: 6000 })).status).toBe(201)
+  })
+  it('get their first order back when they resend it changed', async () => {
+    const id = await inShop((s) => dish(s))
+    const first = (await (await order('UA', 'key-1-xx', id, 1)).json()) as Order
+    for (const changed of [await order('UA', 'key-1-xx', id, 3, { note: 'แก้' }), await order('UA', 'key-1-xx', id, 1, { items: [] })]) {
+      expect(changed.status).toBe(200)
+      expect(await changed.json()).toMatchObject({ id: first.id, note: first.note, items: [{ qty: 1 }] })
+    }
+    await inShop((s) => expect(s.activeOrders()).toHaveLength(1))
   })
 })
 
@@ -133,7 +158,8 @@ describe('the kitchen screen', () => {
   })
   it('slows down PIN guessing without locking out the shop', async () => {
     const from = (ip: string, pin: string) => login('/api/shop/login', pin, { ip }).then((r) => r.status)
-    expect(await Promise.all(Array.from({ length: 8 }, () => from('198.51.100.7', '0000')))).toEqual([401, 401, 401, 401, 401, 429, 429, 429])
+    expect(await Promise.all(Array.from({ length: 8 }, () => from('198.51.100.7', '0000'))))
+      .toSatisfy((all: number[]) => all.filter((s) => s === 401).length === 5 && all.filter((s) => s === 429).length === 3)
     expect(await from('198.51.100.7', '1234')).toBe(429)
     expect(await from('203.0.113.9', '1234')).toBe(204)
     // One IPv6 customer switching addresses is still one customer.
@@ -158,8 +184,9 @@ describe('the kitchen screen', () => {
     expect((await login('/api/shop/owner', '123456')).status).toBe(401) // the shop session comes first
     expect((await login('/api/shop/owner', '1234', { cookie: staff })).status).toBe(401)
     const boss = `${staff}; ${cookiesOf(await login('/api/shop/owner', '123456', { cookie: staff }))}`
-    expect(await Promise.all(calls.map(async ([method, path, body]) => (await api(path, { method, body, cookie: boss })).status)))
-      .toEqual([201, 200, 200, 200, 204])
+    const done: number[] = []
+    for (const [method, path, body] of calls) done.push((await api(path, { method, body, cookie: boss })).status)
+    expect(done).toEqual([201, 200, 200, 200, 204])
     expect(await (await api('/api/shop/menu', { cookie: boss })).json()).toMatchObject({ is_owner: true })
     expect((await api(`/api/shop/menu/${id}`, { method: 'PATCH', body: { is_available: false }, cookie: staff })).status).toBe(200)
   })

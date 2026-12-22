@@ -31,7 +31,7 @@ const fail = (status: number, code: string, message: string) => new DomainError(
 const badJson = () => fail(400, 'bad_json', 'ข้อมูลที่ส่งมาไม่ถูกต้อง')
 
 const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString())
-const orderJson = ({ line_user_id: _, ...o }: Omit<Order, 'ready_notice'>) => ({
+const orderJson = ({ line_user_id: _, idempotency_key: __, ...o }: Omit<Order, 'ready_notice'>) => ({
   ...o,
   pay_by: iso(o.pay_by),
   paid_at: iso(o.paid_at),
@@ -39,9 +39,10 @@ const orderJson = ({ line_user_id: _, ...o }: Omit<Order, 'ready_notice'>) => ({
   created_at: iso(o.created_at),
   updated_at: iso(o.updated_at),
 })
-/** The customer's own view: with the PromptPay QR while the order waits for payment. */
+/** The customer's own view: with the key of the cart it came from, and the PromptPay QR while it waits for payment. */
 const customerJson = (cfg: Config, { ready_notice: _, ...o }: Omit<MyOrder, 'ahead'> & { ahead?: number }) => ({
   ...orderJson(o),
+  idempotency_key: o.idempotency_key,
   ...(o.status === 'PENDING_PAYMENT' && cfg.promptPayId && { pay_qr: promptPayPayload(cfg.promptPayId, o.total_satang) }),
 })
 
@@ -123,8 +124,9 @@ async function customerId({ req, cfg }: Ctx): Promise<string> {
   try {
     return (await verifyIdToken(token, cfg.loginChannelId)) ?? ''
   } catch (e) {
+    // LINE is down, which says nothing about the customer. A 401 would tell them to log in again.
     console.error('verify LINE login', String(e))
-    return ''
+    throw fail(503, 'line_unavailable', 'ติดต่อ LINE ไม่ได้ชั่วคราว ลองใหม่อีกครั้ง')
   }
 }
 

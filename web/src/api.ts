@@ -48,6 +48,7 @@ export interface Order {
   paid_at?: string
   seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
+  idempotency_key?: string // customer only: the key of the cart it came from
   ahead?: number // customer only: orders in front of this one
   ready_notice?: 'PENDING' | 'SENT' | 'FAILED' | null // shop only: the LINE message that the food is ready
   items: OrderItem[]

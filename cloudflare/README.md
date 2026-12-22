@@ -38,7 +38,7 @@ LINE webhook ──┘                              └─ Worker (src/index.ts)
 3. `npm run deploy` ทดสอบ build แล้วเอาขึ้น ครั้งแรกจะเปิดหน้าให้ล็อกอิน Cloudflare เสร็จแล้วพิมพ์ URL ออกมา 3 อัน
 4. LINE Developers:
    - LINE Login channel → LIFF → **Endpoint URL**
-   - LINE Login channel → Basic settings → **Linked LINE Official Account** เลือก OA ของร้าน และเปิด scope `profile` ใน LIFF
+   - LINE Login channel → Basic settings → **Linked LINE Official Account** เลือก OA ของร้าน และเปิด scope `openid` กับ `profile` ใน LIFF (ไม่มี `openid` ลูกค้าจะเข้าสั่งไม่ได้)
      ลูกค้าต้องเป็นเพื่อนกับ OA ถึงจะได้ข้อความตอนอาหารเสร็จ หน้าสั่งอาหารจะชวนเพิ่มเพื่อนให้คนที่ยังไม่ได้เพิ่ม
    - Messaging API channel → **Webhook URL** แล้วเปิด *Use webhook* และกด *Verify*
 5. เปิด `/shop` บนแท็บเล็ต ใส่ `SHOP_PIN` แตะจอหนึ่งครั้งให้เสียงทำงาน แล้วเพิ่มเมนูที่แท็บเมนูด้วย `OWNER_PIN`

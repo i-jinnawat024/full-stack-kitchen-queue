@@ -119,6 +119,12 @@ describe('status changes', () => {
       expect(messages(state)).toEqual([])
       s.transition(o.id, 'READY', SHOP)
       expect(messages(state)).toHaveLength(1)
+      shop.clock = () => at(11, 1)
+      const [n] = s.takeNotifications(10)
+      s.notificationFailed(n.id, 'LINE 503', at(11, 2)) // LINE is down: it waits for another try
+      s.transition(o.id, 'PREPARING', SHOP)
+      expect(messages(state)).toEqual([])
+      s.transition(o.id, 'READY', SHOP)
       s.transition(o.id, 'PICKED_UP', SHOP) // collected before the message went out: no need to send it
       shop.clock = () => at(12)
       expect(s.takeNotifications(10)).toEqual([])

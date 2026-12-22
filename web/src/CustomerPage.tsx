@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { api, ApiError, baht, errorText, hoursText, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
@@ -23,6 +23,10 @@ type Status = ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: 
 
 const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().join(',')}`
 
+/** What was ordered, to compare a cart with the order the server has. */
+const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
+  JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
+
 export default function CustomerPage() {
   const [session, setSession] = useState<Session | null>(null)
   const [menu, setMenu] = useState<MenuItem[]>([])
@@ -40,12 +44,12 @@ export default function CustomerPage() {
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
-  // One submission attempt. If the answer is lost (network drop, server error)
-  // the customer taps again and we resend the SAME key, so the server returns
-  // the order it already created instead of making a second. It is cleared only
-  // when the customer changes the order or the server clearly says no. The
-  // payment method belongs to it: a different method is a different order.
-  const [attempt, setAttempt] = useState<{ key: string; payment: PaymentMethod } | null>(null)
+  // One key per cart, until the server says that cart became an order. The key
+  // stays even when the customer edits the cart after a failed try: that try may
+  // have reached the shop, and then the same key gets that order back instead of
+  // making a second one.
+  const cartKey = useRef('')
+  const [unsure, setUnsure] = useState(false) // a try got no clear answer
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
@@ -101,10 +105,9 @@ export default function CustomerPage() {
   const total = cart.reduce((s, l) => s + l.item.price_satang * l.qty, 0)
   const count = cart.reduce((s, l) => s + l.qty, 0)
   const methods = shop?.payment_methods ?? ['cash']
-  const payment: PaymentMethod = attempt?.payment ?? (methods.includes(method) ? method : 'cash')
+  const payment: PaymentMethod = methods.includes(method) ? method : 'cash'
 
   function add(item: MenuItem, options: string[], qty: number) {
-    setAttempt(null) // a changed cart is a different order
     const key = lineKey(item.id, options)
     setCart((c) =>
       c.some((l) => l.key === key)
@@ -113,7 +116,6 @@ export default function CustomerPage() {
     )
   }
   function changeQty(key: string, delta: number) {
-    setAttempt(null)
     setCart((c) => c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0))
   }
   function go(v: typeof view) {
@@ -123,34 +125,52 @@ export default function CustomerPage() {
     window.scrollTo({ top: 0 })
   }
 
+  const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
+  /** The cart became this order, so it is done with. */
+  function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
+    cartKey.current = ''
+    setUnsure(false)
+    setCart([])
+    setNote('')
+    go('home')
+    if (contents(o) !== contents(wanted)) {
+      setError(`ออเดอร์ก่อนที่คุณแก้ถึงร้านไปแล้ว เป็นคิว ${o.order_no} ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ตรวจรายการในบิล`)
+    }
+  }
+  // A try without an answer did reach the shop: its order shows up in the list.
+  useEffect(() => {
+    const o = !submitting && cartKey.current && orders.find((o) => o.idempotency_key === cartKey.current)
+    if (o) ordered(o, inCart())
+  }, [orders, submitting]) // the cart is read as it is at that moment
+
   async function submit() {
-    const current = attempt ?? { key: crypto.randomUUID(), payment }
-    setAttempt(current)
+    cartKey.current ||= crypto.randomUUID()
+    const sent = inCart()
     setError('')
     setSubmitting(true)
     try {
       const created = await api.createOrder(
-        cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })),
-        note.trim(),
-        current.payment,
+        sent.items,
+        sent.note,
+        sent.payment_method,
         total,
-        current.key,
+        cartKey.current,
       )
-      setAttempt(null)
-      setCart([])
-      setNote('')
       setOrders((list) => [created, ...list.filter((o) => o.id !== created.id)])
-      go('home')
+      ordered(created, sent)
       // The order is in. A failed refresh here must not read as a failed order.
       loadOrders().catch(() => {})
       loadMenu().catch(() => {})
     } catch (e) {
-      // 4xx: the server refused, so nothing was created and the next tap starts
-      // afresh. No answer, or a 5xx: the order may exist, so keep the attempt.
+      // No answer, or a 5xx: the order may exist. If it does, loading the
+      // orders shows its bill.
       if (!(e instanceof ApiError) || e.status >= 500) {
         setError('ยังไม่รู้ว่าออเดอร์ถึงร้านหรือไม่ ตรวจอินเทอร์เน็ตแล้วกดสั่งอีกครั้ง ระบบจะไม่สั่งซ้ำ')
+        setUnsure(true)
+        loadOrders().catch(() => {})
       } else {
-        setAttempt(null)
+        // These come after the server looked for an order with this key, so there is none.
+        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid'].includes(e.code)) setUnsure(false)
         setError(e.message)
         if (['sold_out', 'price_changed', 'invalid'].includes(e.code)) loadMenu().catch(() => {})
         if (e.code === 'closed') loadShop().catch(() => {})
@@ -233,7 +253,6 @@ export default function CustomerPage() {
               rows={2}
               placeholder="เช่น ขอช้อนส้อม แยกน้ำซุป"
               onChange={(e) => {
-                setAttempt(null)
                 setNote(e.target.value)
               }}
             />
@@ -254,7 +273,6 @@ export default function CustomerPage() {
                     name="payment"
                     checked={payment === m}
                     onChange={() => {
-                      setAttempt(null)
                       setMethod(m)
                     }}
                   />
@@ -272,8 +290,8 @@ export default function CustomerPage() {
 
         <div className="dock">
           {errorNote}
-          {!shop.open && !attempt && <p className="notice">{closedText}</p>}
-          <button className="main wide" disabled={submitting || cart.length === 0 || (!shop.open && !attempt)} onClick={submit}>
+          {!shop.open && !unsure && <p className="notice">{closedText}</p>}
+          <button className="main wide" disabled={submitting || cart.length === 0 || (!shop.open && !unsure)} onClick={submit}>
             <span>{submitting ? 'กำลังส่ง…' : payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'}</span>
             <span>{baht(total)}</span>
           </button>
@@ -324,7 +342,7 @@ export default function CustomerPage() {
         <ul className="menu">
           {menu.map((m) => {
             const soldOut = m.remaining === 0
-            const inCart = cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)
+            const chosen = cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)
             return (
               <li key={m.id}>
                 {/* The whole row is the button: a big target for a thumb. */}
@@ -335,7 +353,7 @@ export default function CustomerPage() {
                     <span className="price">{soldOut ? 'หมดแล้ว' : baht(m.price_satang)}</span>
                     {!soldOut && m.remaining !== null && m.remaining <= 5 && <span className="few">เหลือ {m.remaining} ที่</span>}
                   </span>
-                  {!soldOut && <span className={`add ${inCart > 0 ? 'has' : ''}`}>{inCart > 0 ? inCart : '+'}</span>}
+                  {!soldOut && <span className={`add ${chosen > 0 ? 'has' : ''}`}>{chosen > 0 ? chosen : '+'}</span>}
                 </button>
               </li>
             )
