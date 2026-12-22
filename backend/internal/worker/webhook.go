@@ -8,11 +8,6 @@ import (
 	"lineorder/internal/line"
 )
 
-// ChatReplier turns a customer's text message into an order suggestion.
-type ChatReplier interface {
-	Reply(ctx context.Context, userID, text string) string
-}
-
 type webhookStore interface {
 	MarkWebhookEventSeen(ctx context.Context, eventID string) (bool, error)
 }
@@ -24,9 +19,6 @@ type WebhookWorker struct {
 	Store   webhookStore
 	Replier line.Replier
 	LiffURL string
-	// Chat reads free-text messages and suggests a cart. Nil keeps the plain
-	// behaviour of answering every chat with the ordering link.
-	Chat    ChatReplier
 	Workers int
 	Log     *slog.Logger
 }
@@ -73,12 +65,10 @@ func (w *WebhookWorker) handle(ctx context.Context, ev line.Event) {
 		text := "สั่งอาหารได้ที่นี่เลยครับ 👉 " + w.LiffURL
 		if ev.Type == "follow" {
 			text = "ขอบคุณที่เพิ่มเพื่อนครับ 🙏\n" + text
-		}
-		// A typed message may be an order. Stickers, images and the like keep
-		// the plain link. Chat.Reply always returns something sendable, even
-		// when the model is down, so the customer is never left unanswered.
-		if ev.Type == "message" && w.Chat != nil && ev.Message != nil && ev.Message.Type == "text" && ev.Source.UserID != "" {
-			text = w.Chat.Reply(ctx, ev.Source.UserID, ev.Message.Text)
+		} else if ev.Message != nil && ev.Message.Type == "text" {
+			// Customers used to order by typing. Without this line they could
+			// believe the bot's answer means the order was taken.
+			text = "ข้อความในแชทยังไม่ใช่การสั่งอาหารนะครับ\n" + text
 		}
 		// The reply token expires about a minute after the event, so a long
 		// queue here means failed replies. Watch the queue length.

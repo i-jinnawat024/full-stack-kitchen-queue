@@ -1,0 +1,4 @@
+# Local development: copy to .dev.vars. PINs are 1234 (shop) and 123456 (owner), and any customer is let in.
+# The Worker refuses to run with DEV_AUTH on anything but localhost.
+DEV_AUTH=true
+PROMPTPAY_ID=0812345678

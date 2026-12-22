@@ -36,7 +36,7 @@ services:
   app:
     logging: *logging
     # Set APP_IMAGE to an image built elsewhere (CI, your laptop) to skip building
-    # on a small server: compiling the Anthropic SDK needs more than 2 GB of memory.
+    # on a small server.
     image: ${APP_IMAGE:-line-food-order:local}
     build:
       context: ../..
@@ -56,10 +56,11 @@ services:
       LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?set LINE_CHANNEL_SECRET}
       LINE_CHANNEL_ACCESS_TOKEN: ${LINE_CHANNEL_ACCESS_TOKEN:?set LINE_CHANNEL_ACCESS_TOKEN}
       SHOP_PIN: ${SHOP_PIN:?set SHOP_PIN}
+      OWNER_PIN: ${OWNER_PIN:?set OWNER_PIN}
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (openssl rand -hex 32)}
+      SHOP_ALERT_LINE_USER_IDS: ${SHOP_ALERT_LINE_USER_IDS:-}
+      SHOP_ALERT_AFTER: ${SHOP_ALERT_AFTER:-3m}
       PROMPTPAY_ID: ${PROMPTPAY_ID:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-5-5}
       SHOP_TIMEZONE: Asia/Bangkok
       BACKUP_STATUS_FILE: /backups/last_success
     volumes:

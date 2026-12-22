@@ -1,0 +1,538 @@
+// All reads and writes of the shop's SQLite database, which lives inside the
+// Durable Object. SQL calls are synchronous and the object runs one piece of
+// JavaScript at a time, so nothing can slip in between the statements of one
+// method: 50 customers racing for the last 10 plates simply take turns.
+// tx() adds "all or nothing" when a rule refuses half way through.
+import {
+  ACTIVE, canTransition, checkCart, checkOptions, customerMayCancel, dateOf, invalid, invalidTransition, MAX_UNPAID,
+  normalizeMenu, notFound, notificationFor, outOfHours, paused, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
+  tooManyUnpaid, unseenAlert, withinHours,
+  type Actor, type CartLine, type MenuInput, type PaymentMethod, type Settings, type Status,
+} from './domain'
+
+// Append only: each entry runs once per database, in order. Never edit one that has been deployed.
+const MIGRATIONS = [
+  `
+  CREATE TABLE menu_items (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT    NOT NULL,
+    price_satang INTEGER NOT NULL CHECK (price_satang >= 0),
+    is_available INTEGER NOT NULL DEFAULT 1,
+    daily_limit  INTEGER CHECK (daily_limit IS NULL OR daily_limit >= 0),
+    options      TEXT    NOT NULL DEFAULT '[]', -- JSON array
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    deleted_at   INTEGER -- the row stays: old orders point at it, and it can be restored
+  );
+  CREATE TABLE menu_daily_sales (
+    menu_item_id INTEGER NOT NULL REFERENCES menu_items (id),
+    sale_date    TEXT    NOT NULL,
+    sold         INTEGER NOT NULL CHECK (sold >= 0),
+    PRIMARY KEY (menu_item_id, sale_date)
+  ) WITHOUT ROWID;
+  CREATE TABLE daily_counters (sale_date TEXT PRIMARY KEY, last_no INTEGER NOT NULL) WITHOUT ROWID;
+  CREATE TABLE shop_settings (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    accepting_orders INTEGER NOT NULL DEFAULT 1,
+    open_minute      INTEGER NOT NULL DEFAULT 600,
+    close_minute     INTEGER NOT NULL DEFAULT 1200
+  );
+  INSERT INTO shop_settings (id) VALUES (1);
+  CREATE TABLE orders (
+    id              TEXT PRIMARY KEY,
+    order_no        TEXT    NOT NULL,
+    sale_date       TEXT    NOT NULL,
+    line_user_id    TEXT    NOT NULL,
+    status          TEXT    NOT NULL,
+    total_satang    INTEGER NOT NULL,
+    note            TEXT    NOT NULL,
+    idempotency_key TEXT    NOT NULL,
+    payment_method  TEXT    NOT NULL CHECK (payment_method IN ('cash', 'promptpay')),
+    pay_by          INTEGER, -- a PromptPay order expires if still unpaid by then
+    paid_at         INTEGER,
+    seen_at         INTEGER, -- when the shop acknowledged it; NULL = the kitchen keeps ringing
+    shop_alerted_at INTEGER, -- when the owner was messaged about it; at most once
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    UNIQUE (line_user_id, idempotency_key),
+    UNIQUE (sale_date, order_no)
+  );
+  CREATE INDEX orders_status ON orders (status, created_at);
+  CREATE INDEX orders_user ON orders (line_user_id, created_at);
+  CREATE INDEX orders_unseen ON orders (created_at) WHERE seen_at IS NULL AND shop_alerted_at IS NULL;
+  CREATE TABLE order_items (
+    order_id     TEXT    NOT NULL REFERENCES orders (id),
+    line_no      INTEGER NOT NULL,
+    menu_item_id INTEGER NOT NULL REFERENCES menu_items (id),
+    name         TEXT    NOT NULL, -- as it was when ordered
+    price_satang INTEGER NOT NULL,
+    qty          INTEGER NOT NULL CHECK (qty > 0),
+    options      TEXT    NOT NULL,
+    PRIMARY KEY (order_id, line_no)
+  ) WITHOUT ROWID;
+  -- Who moved which order to which status, and when.
+  CREATE TABLE order_events (
+    id INTEGER PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders (id),
+    from_status TEXT, to_status TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL
+  );
+  -- LINE messages to send. Written together with the change that causes them, sent by the alarm.
+  CREATE TABLE notifications (
+    id              TEXT PRIMARY KEY,
+    order_id        TEXT,
+    about           TEXT,    -- the status it tells about; NULL for an owner alert
+    line_user_id    TEXT    NOT NULL,
+    message         TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SENT', 'FAILED')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error      TEXT,
+    created_at      INTEGER NOT NULL
+  );
+  CREATE INDEX notifications_due ON notifications (next_attempt_at) WHERE status = 'PENDING';
+  CREATE INDEX notifications_order ON notifications (order_id);
+  -- LINE may deliver the same webhook event twice.
+  CREATE TABLE webhook_events (event_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL) WITHOUT ROWID;
+  -- Wrong PIN guesses left per client address (see takeGuess).
+  CREATE TABLE pin_fails (key TEXT PRIMARY KEY, tokens REAL NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+  `,
+]
+
+export interface OrderRow {
+  id: string
+  order_no: string
+  line_user_id: string
+  status: Status
+  total_satang: number
+  note: string
+  idempotency_key: string
+  payment_method: PaymentMethod
+  pay_by: number | null
+  paid_at: number | null
+  seen_at: number | null
+  created_at: number
+  updated_at: number
+  ready_notice: 'PENDING' | 'SENT' | 'FAILED' | null // the LINE message that the food is ready
+}
+export interface OrderItem {
+  menu_item_id: number
+  name: string
+  price_satang: number
+  qty: number
+  options: string[]
+}
+export type Order = OrderRow & { items: OrderItem[] }
+export type MyOrder = Order & { ahead: number } // orders in front of it
+
+export interface MenuItem {
+  id: number
+  name: string
+  price_satang: number
+  is_available: boolean
+  daily_limit: number | null
+  sold_today: number
+  remaining: number | null // null = unlimited
+  options: string[]
+  sort_order: number
+  deleted?: true
+}
+
+export interface CreateInput {
+  userId: string
+  key: string // the same key again returns the first order (double tap, retry after a timeout)
+  lines: CartLine[]
+  note: string
+  payment: PaymentMethod
+  payWithinMs: number
+  expectedTotal?: number // satang the customer saw; refused if it differs
+}
+
+export interface Notification {
+  id: string
+  line_user_id: string
+  message: string
+  attempts: number
+}
+
+const ORDER_COLUMNS = `id, order_no, line_user_id, status, total_satang, note, idempotency_key, payment_method,
+  pay_by, paid_at, seen_at, created_at, updated_at,
+  (SELECT n.status FROM notifications n WHERE n.order_id = orders.id AND n.about = 'READY'
+   ORDER BY n.created_at DESC LIMIT 1) AS ready_notice`
+const marks = (list: unknown[]) => list.map(() => '?').join(',')
+
+export class Store {
+  private readonly storage: DurableObjectStorage
+  private readonly now: () => number
+
+  constructor(storage: DurableObjectStorage, now: () => number) {
+    this.storage = storage
+    this.now = now
+  }
+
+  private rows<T>(sql: string, ...args: SqlStorageValue[]): T[] {
+    return this.storage.sql.exec(sql, ...args).toArray() as T[]
+  }
+  private run(sql: string, ...args: SqlStorageValue[]) {
+    this.storage.sql.exec(sql, ...args)
+  }
+  /** Everything fn writes is kept, or (when it throws) nothing is. */
+  private tx<T>(fn: () => T): T {
+    return this.storage.transactionSync(fn)
+  }
+
+  migrate() {
+    this.run('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)')
+    const done = this.rows<{ v: number }>('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version')[0].v
+    for (let v = done; v < MIGRATIONS.length; v++) {
+      this.tx(() => {
+        this.run(MIGRATIONS[v])
+        this.run('INSERT INTO schema_version (version) VALUES (?)', v + 1)
+      })
+    }
+  }
+
+  // ---- orders ----
+
+  createOrder(input: CreateInput): { order: Order; created: boolean } {
+    // First of all: a key that already made an order gets that order back, whatever else is sent now.
+    const [seen] = this.rows<{ id: string }>(
+      'SELECT id FROM orders WHERE line_user_id = ? AND idempotency_key = ?', input.userId, input.key)
+    if (seen) return { order: this.getOrder(seen.id), created: false }
+    checkCart(input.lines, input.note)
+    const id = this.tx(() => this.insertOrder(input))
+    return { order: this.getOrder(id), created: true }
+  }
+
+  private insertOrder(input: CreateInput): string {
+    const now = this.now()
+    const date = dateOf(now)
+    const settings = this.settings()
+    if (!settings.accepting_orders) throw paused()
+    if (!withinHours(settings, now)) throw outOfHours(settings)
+
+    const promptPay = input.payment === 'promptpay'
+    if (promptPay) {
+      if (!(input.payWithinMs > 0)) throw new Error('PromptPay order without a payment deadline')
+      const [{ n }] = this.rows<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM orders WHERE line_user_id = ? AND status = 'PENDING_PAYMENT'`, input.userId)
+      if (n >= MAX_UNPAID) throw tooManyUnpaid()
+    }
+
+    // Prices come from the database, never from the client.
+    const ids = [...new Set(input.lines.map((l) => l.menu_item_id))]
+    const menu = new Map(this.menuRows(`WHERE m.id IN (${marks(ids)})`, ...ids).map((m) => [m.id, m]))
+    const qty = new Map<number, number>()
+    let total = 0
+    const items = input.lines.map((l): OrderItem => {
+      const m = menu.get(l.menu_item_id)
+      if (!m) throw invalid('ไม่พบเมนูที่เลือก')
+      if (!m.is_available || m.deleted) throw soldOut(m.name)
+      const options = checkOptions(l.options, m.options, m.name)
+      qty.set(m.id, (qty.get(m.id) ?? 0) + l.qty)
+      total += m.price_satang * l.qty
+      return { menu_item_id: m.id, name: m.name, price_satang: m.price_satang, qty: l.qty, options }
+    })
+    if (input.expectedTotal !== undefined && input.expectedTotal !== total) throw priceChanged()
+
+    for (const [id, n] of qty) {
+      const m = menu.get(id)!
+      if (m.remaining !== null && n > m.remaining) throw soldOut(m.name)
+      // Counted without a limit too, so a limit set at noon already knows the morning's sales.
+      this.run(
+        `INSERT INTO menu_daily_sales (menu_item_id, sale_date, sold) VALUES (?, ?, ?)
+         ON CONFLICT DO UPDATE SET sold = sold + excluded.sold`, id, date, n)
+    }
+
+    const [{ last_no }] = this.rows<{ last_no: number }>(
+      `INSERT INTO daily_counters (sale_date, last_no) VALUES (?, 1)
+       ON CONFLICT DO UPDATE SET last_no = last_no + 1 RETURNING last_no`, date)
+    if (last_no === 1) this.cleanUp() // once a day is plenty
+    const id = crypto.randomUUID()
+    const status: Status = promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED'
+    this.run(
+      `INSERT INTO orders (id, order_no, sale_date, line_user_id, status, total_satang, note, idempotency_key,
+                           payment_method, pay_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, String(last_no).padStart(3, '0'), date, input.userId, status, total, input.note, input.key,
+      input.payment, promptPay ? now + input.payWithinMs : null, now, now)
+    items.forEach((it, i) =>
+      this.run(
+        `INSERT INTO order_items (order_id, line_no, menu_item_id, name, price_satang, qty, options)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id, i + 1, it.menu_item_id, it.name, it.price_satang, it.qty, JSON.stringify(it.options)))
+    this.logEvent(id, null, status, 'customer')
+    return id
+  }
+
+  private logEvent(id: string, from: Status | null, to: Status, actor: string) {
+    this.run('INSERT INTO order_events (order_id, from_status, to_status, actor, at) VALUES (?, ?, ?, ?, ?)',
+      id, from, to, actor, this.now())
+  }
+
+  /** Moves an order to a new status, with its stock release and LINE message, if this actor may do that. */
+  transition(id: string, to: Status, actor: Actor): Order {
+    this.tx(() => {
+      const [o] = this.rows<OrderRow & { sale_date: string }>(
+        `SELECT ${ORDER_COLUMNS}, sale_date FROM orders WHERE id = ?`, id)
+      if (!o) throw notFound()
+      if (actor.kind === 'customer') {
+        if (actor.userId !== o.line_user_id) throw notFound() // do not reveal that someone else's order exists
+        if (to !== 'CANCELLED' || !customerMayCancel(o.status)) throw invalidTransition()
+      }
+      if (!canTransition(o.status, to)) throw invalidTransition()
+
+      const now = this.now()
+      const paid = o.status === 'PENDING_PAYMENT' && to === 'PREPARING' // the shop saw the money
+      const seen = actor.kind === 'shop' // a shop that acts on an order has clearly seen it
+      this.run(
+        `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
+           paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
+        to, now, paid ? now : null, seen ? now : null, id)
+      this.logEvent(id, o.status, to, actor.kind)
+      if (releasesStock(to)) {
+        this.run(
+          `UPDATE menu_daily_sales SET sold = MAX(sold - x.qty, 0)
+           FROM (SELECT menu_item_id AS item, SUM(qty) AS qty FROM order_items WHERE order_id = ? GROUP BY 1) AS x
+           WHERE menu_item_id = x.item AND sale_date = ?`, id, o.sale_date)
+      }
+      if (o.status === 'READY') { // taken back, or already at the counter
+        this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND status = 'PENDING'`, id)
+      }
+      const msg = notificationFor(o, to, actor.kind)
+      if (msg) this.notify(o.line_user_id, msg, { id, about: to }, to === 'READY' ? READY_DELAY_MS : 0)
+    })
+    return this.getOrder(id)
+  }
+
+  /** The shop acknowledged an order. Repeating it keeps the first time. */
+  markSeen(id: string): Order {
+    this.run('UPDATE orders SET seen_at = ? WHERE id = ? AND seen_at IS NULL', this.now(), id)
+    return this.getOrder(id)
+  }
+
+  getOrder(id: string): Order {
+    const [o] = this.orders('WHERE id = ?', id)
+    if (!o) throw notFound()
+    return o
+  }
+  ordersOf(userId: string): MyOrder[] {
+    return this.orders('WHERE line_user_id = ? ORDER BY created_at DESC, order_no DESC LIMIT 10', userId)
+      .map((o) => ({ ...o, ahead: ['CONFIRMED', 'PREPARING'].includes(o.status) ? this.queue(o.created_at) : 0 }))
+  }
+  /** Orders the kitchen still has to finish, or only those placed before a moment. */
+  private queue(before = Number.MAX_SAFE_INTEGER): number {
+    return this.rows<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ?`, before)[0].n
+  }
+  /** What the kitchen board shows, first come first. */
+  activeOrders(): Order[] {
+    return this.orders(`WHERE status IN (${marks(ACTIVE)}) ORDER BY created_at, order_no`, ...ACTIVE)
+  }
+
+  private orders(where: string, ...args: SqlStorageValue[]): Order[] {
+    return this.rows<OrderRow>(`SELECT ${ORDER_COLUMNS} FROM orders ${where}`, ...args).map((o) => ({
+      ...o,
+      items: this.rows<Omit<OrderItem, 'options'> & { options: string }>(
+        `SELECT menu_item_id, name, price_satang, qty, options FROM order_items WHERE order_id = ? ORDER BY line_no`, o.id,
+      ).map((it) => ({ ...it, options: JSON.parse(it.options) as string[] })),
+    }))
+  }
+
+  // ---- settings ----
+
+  settings(): Settings {
+    const [s] = this.rows<Omit<Settings, 'accepting_orders'> & { accepting_orders: number }>(
+      'SELECT accepting_orders, open_minute, close_minute FROM shop_settings')
+    return { ...s, accepting_orders: s.accepting_orders === 1 }
+  }
+
+  updateSettings(patch: Partial<Settings>): Settings {
+    const s = { ...this.settings(), ...patch }
+    if ([s.open_minute, s.close_minute].some((m) => m < 0 || m >= 24 * 60)) throw invalid('เวลาเปิดปิดไม่ถูกต้อง')
+    this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?',
+      Number(s.accepting_orders), s.open_minute, s.close_minute)
+    return s
+  }
+
+  /** What a customer needs to know before ordering. */
+  shopStatus(): Settings & { open: boolean; queue: number } {
+    const s = this.settings()
+    return { ...s, open: s.accepting_orders && withinHours(s, this.now()), queue: this.queue() }
+  }
+
+  // ---- menu ----
+
+  private menuRows(where: string, ...args: SqlStorageValue[]): MenuItem[] {
+    interface Row {
+      id: number; name: string; price_satang: number; is_available: number; daily_limit: number | null; options: string; sort_order: number; sold: number; deleted_at: number | null
+    }
+    return this.rows<Row>(
+      `SELECT m.*, COALESCE(d.sold, 0) AS sold FROM menu_items m
+       LEFT JOIN menu_daily_sales d ON d.menu_item_id = m.id AND d.sale_date = ?
+       ${where} ORDER BY m.sort_order, m.id`, dateOf(this.now()), ...args,
+    ).map((r) => ({
+      id: r.id, name: r.name, price_satang: r.price_satang, is_available: r.is_available === 1,
+      daily_limit: r.daily_limit, sold_today: r.sold,
+      remaining: r.daily_limit === null ? null : Math.max(r.daily_limit - r.sold, 0),
+      options: JSON.parse(r.options) as string[], sort_order: r.sort_order,
+      ...(r.deleted_at !== null && { deleted: true as const }),
+    }))
+  }
+
+  menuForCustomers = () => this.menuRows('WHERE m.is_available = 1 AND m.deleted_at IS NULL')
+  menuForShop = () => this.menuRows('')
+
+  private menuItem(id: number): MenuItem {
+    const [m] = this.menuRows('WHERE m.id = ?', id)
+    if (!m) throw notFound()
+    return m
+  }
+  private liveMenuItem(id: number): MenuItem {
+    const m = this.menuItem(id)
+    if (m.deleted) throw notFound()
+    return m
+  }
+
+  setAvailable(id: number, available: boolean): MenuItem {
+    this.liveMenuItem(id)
+    this.run('UPDATE menu_items SET is_available = ? WHERE id = ?', Number(available), id)
+    return this.menuItem(id)
+  }
+
+  /** Adds a dish at the end of the menu, on sale at once. */
+  createMenuItem(input: MenuInput): MenuItem {
+    const m = normalizeMenu(input)
+    const [{ id }] = this.rows<{ id: number }>(
+      `INSERT INTO menu_items (name, price_satang, options, daily_limit, sort_order)
+       VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM menu_items)) RETURNING id`,
+      m.name, m.price_satang, JSON.stringify(m.options), m.daily_limit)
+    return this.menuItem(id)
+  }
+
+  /**
+   * Changes a dish. Orders already placed keep the name and price they were
+   * made with. It leaves is_available alone, so saving an open form cannot
+   * undo "sold out" pressed in the kitchen.
+   */
+  updateMenuItem(id: number, input: MenuInput): MenuItem {
+    const m = normalizeMenu(input)
+    this.liveMenuItem(id)
+    this.run('UPDATE menu_items SET name = ?, price_satang = ?, options = ?, daily_limit = ? WHERE id = ?',
+      m.name, m.price_satang, JSON.stringify(m.options), m.daily_limit, id)
+    return this.menuItem(id)
+  }
+
+  setDeleted(id: number, deleted: boolean): MenuItem {
+    this.menuItem(id)
+    this.run('UPDATE menu_items SET deleted_at = ? WHERE id = ?', deleted ? this.now() : null, id)
+    return this.menuItem(id)
+  }
+
+  reorderMenu(ids: number[]) {
+    this.tx(() => ids.forEach((id, i) => this.run('UPDATE menu_items SET sort_order = ? WHERE id = ?', i + 1, id)))
+  }
+
+  // ---- background work ----
+
+  /** PromptPay orders still unpaid after their deadline. */
+  staleOrders(): string[] {
+    return this.rows<{ id: string }>(
+      `SELECT id FROM orders WHERE status = 'PENDING_PAYMENT' AND pay_by <= ? ORDER BY pay_by LIMIT 100`, this.now(),
+    ).map((r) => r.id)
+  }
+
+  /** Queues one message per owner about open orders nobody acknowledged in time. Each order counts once. */
+  alertUnseen(afterMs: number, owners: string[]): number {
+    if (owners.length === 0) return 0
+    return this.tx(() => {
+      const missed = this.rows<{ id: string; order_no: string; created_at: number }>(
+        `SELECT id, order_no, created_at FROM orders
+         WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED') AND created_at <= ?
+         ORDER BY created_at`, this.now() - afterMs)
+      if (missed.length === 0) return 0
+      for (const o of missed) this.run('UPDATE orders SET shop_alerted_at = ? WHERE id = ?', this.now(), o.id)
+      const msg = unseenAlert(missed)
+      for (const owner of owners) this.notify(owner, msg)
+      return missed.length
+    })
+  }
+
+  private notify(userId: string, message: string, order?: { id: string; about: Status }, delayMs = 0) {
+    this.run(
+      `INSERT INTO notifications (id, order_id, about, line_user_id, message, next_attempt_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      crypto.randomUUID(), order?.id ?? null, order?.about ?? null, userId, message, this.now() + delayMs, this.now())
+  }
+
+  /** Messages due now. The attempt is counted before sending, so a crash cannot retry forever. */
+  takeNotifications(limit: number): Notification[] {
+    const due = this.rows<{ id: string }>(
+      `SELECT id FROM notifications WHERE status = 'PENDING' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`,
+      this.now(), limit)
+    return due.map(({ id }) => this.rows<Notification>(
+      `UPDATE notifications SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?
+       RETURNING id, line_user_id, message, attempts`, this.now() + 60_000, id)[0])
+  }
+  notificationSent(id: string) {
+    this.run(`UPDATE notifications SET status = 'SENT', last_error = NULL WHERE id = ?`, id)
+  }
+  /** Tries again at retryAt, or gives up when it is null. */
+  notificationFailed(id: string, error: string, retryAt: number | null) {
+    this.run(`UPDATE notifications SET status = ?, last_error = ?, next_attempt_at = COALESCE(?, next_attempt_at) WHERE id = ?`,
+      retryAt === null ? 'FAILED' : 'PENDING', error, retryAt, id)
+  }
+
+  /** When the next piece of background work is due, or null for none. */
+  nextDue(alertAfterMs: number, alerts: boolean): number | null {
+    const min = (sql: string) => this.rows<{ t: number | null }>(sql)[0].t
+    const unseen = alerts
+      ? min(`SELECT MIN(created_at) AS t FROM orders
+             WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED')`)
+      : null
+    const due = [
+      min(`SELECT MIN(pay_by) AS t FROM orders WHERE status = 'PENDING_PAYMENT'`),
+      unseen === null ? null : unseen + alertAfterMs,
+      min(`SELECT MIN(next_attempt_at) AS t FROM notifications WHERE status = 'PENDING'`),
+    ].filter((t) => t !== null)
+    return due.length ? Math.min(...due) : null
+  }
+
+  /** False when LINE delivered this event before. */
+  firstWebhookEvent(id: string): boolean {
+    return this.rows('INSERT INTO webhook_events (event_id, received_at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING event_id',
+      id, this.now()).length === 1
+  }
+
+  /** Drops bookkeeping nobody will look at again. Orders are kept. */
+  private cleanUp() {
+    const day = 86_400_000
+    this.run('DELETE FROM webhook_events WHERE received_at < ?', this.now() - 7 * day)
+    this.run(`DELETE FROM notifications WHERE status = 'SENT' AND created_at < ?`, this.now() - 30 * day)
+    this.run('DELETE FROM pin_fails WHERE at < ?', this.now() - day)
+  }
+
+  // ---- PIN guesses ----
+
+  /**
+   * Takes one guess from this address's budget before the PIN is checked, so
+   * many requests at once cannot slip through. False when it is used up: 5
+   * wrong guesses, then one more every 12 seconds. A right PIN is refunded, so
+   * someone guessing from another address never locks the shop out. It is
+   * stored, because the object can be put to sleep at any time.
+   */
+  takeGuess(key: string): boolean {
+    const left = this.guessesLeft(key)
+    if (left < 1) return false
+    this.saveGuesses(key, left - 1)
+    return true
+  }
+  refundGuess(key: string) {
+    this.saveGuesses(key, Math.min(this.guessesLeft(key) + 1, 5))
+  }
+  private guessesLeft(key: string): number {
+    const [f] = this.rows<{ tokens: number; at: number }>('SELECT tokens, at FROM pin_fails WHERE key = ?', key)
+    return f ? Math.min(5, f.tokens + (this.now() - f.at) / 12_000) : 5
+  }
+  private saveGuesses(key: string, left: number) {
+    if (left >= 5) this.run('DELETE FROM pin_fails WHERE key = ?', key)
+    else this.run('INSERT OR REPLACE INTO pin_fails (key, tokens, at) VALUES (?, ?, ?)', key, left, this.now())
+  }
+}

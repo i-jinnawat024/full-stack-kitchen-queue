@@ -23,6 +23,14 @@ type SoldOutError struct{ ItemName string }
 
 func (e *SoldOutError) Error() string { return fmt.Sprintf("%s หมดแล้ว", e.ItemName) }
 
+// PriceChangedError: the owner changed a price after the customer loaded the
+// menu, so the total they agreed to is not what the order would cost.
+type PriceChangedError struct{}
+
+func (e *PriceChangedError) Error() string {
+	return "ราคาเมนูเพิ่งเปลี่ยน กรุณาดูยอดใหม่แล้วกดยืนยันอีกครั้ง"
+}
+
 // ClosedError: the shop switched orders off (the "pause" button).
 type ClosedError struct{}
 
@@ -74,6 +82,7 @@ type MenuItem struct {
 	Remaining   *int     `json:"remaining"` // nil = unlimited
 	Options     []string `json:"options"`
 	SortOrder   int      `json:"sort_order"`
+	Deleted     bool     `json:"deleted,omitempty"` // removed by the owner; only the shop sees these
 }
 
 type Item struct {
@@ -95,6 +104,7 @@ type Order struct {
 	Payment     PaymentMethod `json:"payment_method"`
 	PayBy       *time.Time    `json:"pay_by,omitempty"`  // PromptPay orders: expires if unpaid by then
 	PaidAt      *time.Time    `json:"paid_at,omitempty"` // when the shop confirmed the money
+	SeenAt      *time.Time    `json:"seen_at,omitempty"` // when the shop acknowledged the order; nil = nobody has yet
 	PayQR       string        `json:"pay_qr,omitempty"`  // PromptPay QR text; only while waiting for payment
 	Items       []Item        `json:"items"`
 	CreatedAt   time.Time     `json:"created_at"`
@@ -117,6 +127,7 @@ type CreateInput struct {
 	Payment        PaymentMethod // empty means pay at pickup
 	PayWithin      time.Duration // how long a PromptPay order may wait for the transfer
 	Lines          []CartLine
+	ExpectedTotal  *int64 // satang the customer saw; the order is refused if it differs. nil = not checked
 }
 
 // ValidateCart checks the shape of a cart before touching the database.

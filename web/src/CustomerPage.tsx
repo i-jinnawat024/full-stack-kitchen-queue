@@ -1,22 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import {
-  api,
-  ApiError,
-  baht,
-  clock,
-  minuteToClock,
-  statusLabel,
-  timeOf,
-  type CustomerSlot,
-  type MenuItem,
-  type Order,
-  type PaymentMethod,
-} from './api'
-import { initCustomerAuth, type Session } from './auth'
+import { api, ApiError, baht, errorText, hoursText, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
+import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
-const ACTIVE: Order['status'][] = ['PENDING_PAYMENT', 'CONFIRMED', 'PREPARING', 'READY']
+const OPEN: Order['status'][] = ['PENDING_PAYMENT', 'CONFIRMED', 'PREPARING', 'READY']
+const MAX_QTY = 20
+
+// Past this, tell the customer to contact the shop instead of trusting the wait.
+const SLOW_ACK_MS = 5 * 60_000
+// A cancelled or expired order stays on screen this long, so it does not just vanish.
+const SHOW_ENDED_MS = 60 * 60_000
 
 interface CartEntry {
   key: string // same dish + same options = same line
@@ -24,216 +19,161 @@ interface CartEntry {
   qty: number
   options: string[]
 }
+type Status = ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: number }
 
 const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().join(',')}`
+
+/** What was ordered, to compare a cart with the order the server has. */
+const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
+  JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
 
 export default function CustomerPage() {
   const [session, setSession] = useState<Session | null>(null)
   const [menu, setMenu] = useState<MenuItem[]>([])
+  const [shop, setShop] = useState<Status | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
+  const [now, setNow] = useState(() => Date.now()) // moves with each poll of the orders
   const [cart, setCart] = useState<CartEntry[]>([])
   const [note, setNote] = useState('')
-  const [view, setView] = useState<'menu' | 'cart'>('menu')
+  const [method, setMethod] = useState<PaymentMethod>('cash') // what the customer tapped
+  const [view, setView] = useState<'home' | 'cart'>('home')
+  const [picking, setPicking] = useState<MenuItem | null>(null) // dish whose options are open
+  const [asking, setAsking] = useState<Question | null>(null)
+  const [hidden, setHidden] = useState<string[]>([]) // ended orders the customer has put away
+  const [friend, setFriend] = useState(true)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [slots, setSlots] = useState<CustomerSlot[]>([])
-  const [accepting, setAccepting] = useState(true)
-  const [hours, setHours] = useState('')
-  const [pickup, setPickup] = useState<string | null>(null) // what the customer tapped
-  const [methods, setMethods] = useState<PaymentMethod[]>(['cash']) // what the shop offers right now
-  const [payMins, setPayMins] = useState(15) // how long a PromptPay order waits for the transfer
-  const [method, setMethod] = useState<PaymentMethod>('cash') // what the customer tapped
 
-  // One submission attempt: the idempotency key together with the pickup time
-  // that was sent with it. If the answer is lost (network drop, server error)
-  // the customer taps again and we resend the SAME key and the SAME time, so
-  // the server returns the order it already created instead of making a second.
-  //
-  // It is cleared only by what the customer does (edit the cart or note, tap a
-  // slot) or when the server clearly says no. It is deliberately NOT cleared
-  // when the displayed slot changes by itself: the slot list refreshes every
-  // 20 s, and an order that just committed makes its own slot look fuller.
-  // The payment method belongs to the attempt too: a different method is a
-  // different order, so choosing one clears the attempt.
-  // Set when the cart was filled from a chat message: what could not be used.
-  const [draftInfo, setDraftInfo] = useState<{ skipped: string[] } | null>(null)
-
-  const [attempt, setAttempt] = useState<{ key: string; pickupAt: string; payment: PaymentMethod } | null>(null)
+  // One key per cart, until the server says that cart became an order. The key
+  // stays even when the customer edits the cart after a failed try: that try may
+  // have reached the shop, and then the same key gets that order back instead of
+  // making a second one.
+  const cartKey = useRef('')
+  const [unsure, setUnsure] = useState(false) // a try got no clear answer
 
   const loadMenu = useCallback(async () => {
     const { items } = await api.menu()
     setMenu(items)
-    return items
+    // The owner may have changed prices or removed dishes since these were added.
+    setCart((c) =>
+      c.flatMap((l) => {
+        const item = items.find((m) => m.id === l.item.id)
+        return item && l.options.every((o) => item.options.includes(o)) ? [{ ...l, item }] : []
+      }),
+    )
   }, [])
-
-  const loadSlots = useCallback(async () => {
-    const r = await api.slots()
-    setSlots(r.slots)
-    setAccepting(r.accepting_orders)
-    setHours(`${minuteToClock(r.open_minute)}–${minuteToClock(r.close_minute)}`)
-    setMethods(r.payment_methods)
-    setPayMins(Math.max(1, Math.round(r.pay_within_secs / 60)))
-    return r.slots
-  }, [])
-
-  // The shop's chat bot turned a message into a cart and sent the customer a
-  // link with ?draft=<id>. Fill the cart from it, but only with what the menu
-  // as it is right now still offers, and always let the customer review it:
-  // nothing is ordered until they tap confirm.
-  async function openDraft(items: MenuItem[], slotList: CustomerSlot[]) {
-    const id = new URLSearchParams(location.search).get('draft')
-    if (!id) return
-    // Remove it from the address so a reload or a shared link does not refill the cart.
-    const url = new URL(location.href)
-    url.searchParams.delete('draft')
-    history.replaceState(null, '', url)
-    try {
-      const d = await api.draft(id)
-      const skipped: string[] = []
-      const entries: CartEntry[] = []
-      for (const l of d.lines) {
-        const item = items.find((m) => m.id === l.menu_item_id)
-        if (!item || item.remaining === 0) {
-          skipped.push(item ? `${item.name} หมดแล้ว` : 'บางรายการไม่อยู่ในเมนูแล้ว')
-          continue
-        }
-        const options = l.options.filter((o) => item.options.includes(o))
-        const key = lineKey(item.id, options)
-        const qty = Math.min(Math.max(l.qty, 1), 20)
-        const found = entries.find((e) => e.key === key)
-        if (found) found.qty = Math.min(found.qty + qty, 20)
-        else entries.push({ key, item, qty, options })
-      }
-      if (entries.length === 0) {
-        setError('ตะกร้าจากข้อความนี้สั่งไม่ได้แล้ว เลือกจากเมนูได้เลยครับ')
-        return
-      }
-      setCart(entries)
-      setNote(d.note)
-      // The hint is in the shop's clock; slots display in the viewer's. Shop and customers share one zone (see clock()).
-      const hinted = slotList.find((sl) => clock(sl.start) === d.pickup_hint)
-      if (hinted) setPickup(hinted.start)
-      setDraftInfo({ skipped })
-      setView('cart')
-    } catch (e) {
-      // Expired, someone else's, or the network: fall back to the plain menu.
-      if (e instanceof ApiError && e.status === 404) {
-        setError('ลิงก์ตะกร้านี้หมดอายุแล้ว ลองพิมพ์สั่งใหม่หรือเลือกจากเมนูได้เลยครับ')
-      } else {
-        setError(e instanceof Error ? e.message : String(e))
-      }
-    }
-  }
-
+  const loadShop = useCallback(async () => setShop(await api.status()), [])
   const loadOrders = useCallback(async () => {
     const { orders } = await api.myOrders()
     setOrders(orders)
+    setNow(Date.now())
   }, [])
 
   useEffect(() => {
     initCustomerAuth()
       .then(async (s) => {
         setSession(s)
-        const [items, , slots] = await Promise.all([loadMenu(), loadOrders(), loadSlots()])
-        await openDraft(items, slots)
+        await Promise.all([loadMenu(), loadOrders(), loadShop()])
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-    // openDraft takes what it needs as arguments and runs once, at startup.
-  }, [loadMenu, loadOrders, loadSlots])
+      .catch((e) => setError(errorText(e)))
+  }, [loadMenu, loadOrders, loadShop])
 
-  // Poll order status while the customer waits. Simple and good enough for
-  // Phase 0; the LINE push tells them when it is ready anyway.
-  const hasActive = orders.some((o) => ACTIVE.includes(o.status))
+  // Poll while an order is open. Not more often: every poll counts against the
+  // free plan's daily requests, and LINE tells them when it is ready anyway.
+  const waiting = orders.some((o) => OPEN.includes(o.status))
   useEffect(() => {
-    if (!session || !hasActive) return
-    const t = setInterval(() => {
+    if (!session) return
+    const refresh = () => {
       if (document.visibilityState === 'visible') loadOrders().catch(() => {})
-    }, 5000)
-    return () => clearInterval(t)
-  }, [session, hasActive, loadOrders])
+    }
+    const back = () => {
+      refresh()
+      if (document.visibilityState === 'visible') loadShop().catch(() => {})
+    }
+    document.addEventListener('visibilitychange', back)
+    const t = waiting ? setInterval(refresh, 15_000) : undefined
+    return () => {
+      document.removeEventListener('visibilitychange', back)
+      clearInterval(t)
+    }
+  }, [session, waiting, loadOrders, loadShop])
 
-  // Slots refresh while the customer is choosing, so "full" shows up before
-  // they tap confirm, not after.
   useEffect(() => {
-    if (!session || view !== 'cart') return
-    loadSlots().catch(() => {})
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible') loadSlots().catch(() => {})
-    }, 20_000)
-    return () => clearInterval(t)
-  }, [session, view, loadSlots])
+    if (waiting) isFriend().then(setFriend)
+  }, [waiting])
 
-  const total = useMemo(() => cart.reduce((s, l) => s + l.item.price_satang * l.qty, 0), [cart])
+  const total = cart.reduce((s, l) => s + l.item.price_satang * l.qty, 0)
   const count = cart.reduce((s, l) => s + l.qty, 0)
+  const methods = shop?.payment_methods ?? ['cash']
+  const payment: PaymentMethod = methods.includes(method) ? method : 'cash'
 
-  // How much kitchen effort this cart needs. A drink-only cart needs none, so
-  // it can take any slot, even a full one.
-  const cartLoad = cart.reduce((s, l) => s + l.item.prep_load * l.qty, 0)
-  const fits = (sl: CustomerSlot) => accepting && (cartLoad === 0 || sl.remaining >= cartLoad)
-
-  // The slot we will submit: the customer's tap if it still fits, otherwise
-  // the earliest slot that does. Derived on every render instead of copied
-  // into state, so it can never go stale when slots refresh.
-  const chosen = slots.find((sl) => sl.start === pickup && fits(sl)) ?? slots.find(fits)
-  const pickupChanged = pickup !== null && chosen !== undefined && chosen.start !== pickup
-
-  // What the confirm button will send: the pending attempt's time if there is
-  // one, else the slot we are showing as selected.
-  const submitAt = attempt?.pickupAt ?? chosen?.start
-  const payment: PaymentMethod = attempt?.payment ?? (methods.includes(method) ? method : 'cash')
-
-  function add(item: MenuItem, options: string[]) {
-    setAttempt(null) // a changed cart is a different order
+  function add(item: MenuItem, options: string[], qty: number) {
     const key = lineKey(item.id, options)
-    setCart((c) => {
-      const found = c.find((l) => l.key === key)
-      if (found) return c.map((l) => (l.key === key ? { ...l, qty: Math.min(l.qty + 1, 20) } : l))
-      return [...c, { key, item, qty: 1, options }]
-    })
-  }
-
-  function changeQty(key: string, delta: number) {
-    setAttempt(null)
     setCart((c) =>
-      c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0),
+      c.some((l) => l.key === key)
+        ? c.map((l) => (l.key === key ? { ...l, qty: Math.min(l.qty + qty, MAX_QTY) } : l))
+        : [...c, { key, item, qty, options }],
     )
   }
+  function changeQty(key: string, delta: number) {
+    setCart((c) => c.map((l) => (l.key === key ? { ...l, qty: l.qty + delta } : l)).filter((l) => l.qty > 0))
+  }
+  function go(v: typeof view) {
+    setView(v)
+    setError('')
+    if (v === 'cart') loadShop().catch(() => {}) // the shop may have closed meanwhile
+    window.scrollTo({ top: 0 })
+  }
+
+  const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
+  /** The cart became this order, so it is done with. */
+  function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
+    cartKey.current = ''
+    setUnsure(false)
+    setCart([])
+    setNote('')
+    go('home')
+    if (contents(o) !== contents(wanted)) {
+      setError(`ออเดอร์ก่อนที่คุณแก้ถึงร้านไปแล้ว เป็นคิว ${o.order_no} ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ตรวจรายการในบิล`)
+    }
+  }
+  // A try without an answer did reach the shop: its order shows up in the list.
+  useEffect(() => {
+    const o = !submitting && cartKey.current && orders.find((o) => o.idempotency_key === cartKey.current)
+    if (o) ordered(o, inCart())
+  }, [orders, submitting]) // the cart is read as it is at that moment
 
   async function submit() {
-    if (!submitAt) return
-    const current = attempt ?? { key: crypto.randomUUID(), pickupAt: submitAt, payment }
-    setAttempt(current)
+    cartKey.current ||= crypto.randomUUID()
+    const sent = inCart()
     setError('')
     setSubmitting(true)
     try {
-      await api.createOrder(
-        cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })),
-        note.trim(),
-        current.pickupAt,
-        current.payment,
-        current.key,
+      const created = await api.createOrder(
+        sent.items,
+        sent.note,
+        sent.payment_method,
+        total,
+        cartKey.current,
       )
-      setAttempt(null)
-      setCart([])
-      setNote('')
-      setPickup(null)
-      setView('menu')
-      window.scrollTo({ top: 0, behavior: 'smooth' })
-      await Promise.all([loadOrders(), loadMenu()])
+      setOrders((list) => [created, ...list.filter((o) => o.id !== created.id)])
+      ordered(created, sent)
+      // The order is in. A failed refresh here must not read as a failed order.
+      loadOrders().catch(() => {})
+      loadMenu().catch(() => {})
     } catch (e) {
-      // 4xx: the server answered and refused, so nothing was created and the
-      // next tap should start a fresh attempt. No answer, or a 5xx: the order
-      // may exist, so keep the attempt and tap again to find out safely.
-      const outcomeUnknown = !(e instanceof ApiError) || e.status >= 500
-      if (outcomeUnknown) {
-        setError('ส่งออเดอร์ไม่สำเร็จ ตรวจการเชื่อมต่อแล้วกดยืนยันอีกครั้งได้เลย ระบบจะไม่สั่งซ้ำ')
-        loadOrders().catch(() => {}) // if it did go through, show it at the top
+      // No answer, or a 5xx: the order may exist. If it does, loading the
+      // orders shows its bill.
+      if (!(e instanceof ApiError) || e.status >= 500) {
+        setError('ยังไม่รู้ว่าออเดอร์ถึงร้านหรือไม่ ตรวจอินเทอร์เน็ตแล้วกดสั่งอีกครั้ง ระบบจะไม่สั่งซ้ำ')
+        setUnsure(true)
+        loadOrders().catch(() => {})
       } else {
-        setAttempt(null)
+        // These come after the server looked for an order with this key, so there is none.
+        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid'].includes(e.code)) setUnsure(false)
         setError(e.message)
-        if (e.code === 'sold_out') loadMenu().catch(() => {})
-        // The slot filled up, passed, or the shop paused: show what is open now.
-        if (['slot_full', 'slot_unavailable', 'closed'].includes(e.code)) loadSlots().catch(() => {})
+        if (['sold_out', 'price_changed', 'invalid'].includes(e.code)) loadMenu().catch(() => {})
+        if (e.code === 'closed') loadShop().catch(() => {})
       }
     } finally {
       setSubmitting(false)
@@ -241,340 +181,315 @@ export default function CustomerPage() {
   }
 
   async function cancel(o: Order) {
-    if (!confirm(`ยกเลิกออเดอร์ #${o.order_no}?`)) return
     try {
       await api.cancelOrder(o.id)
-      await Promise.all([loadOrders(), loadMenu()])
+      setHidden((h) => [...h, o.id])
+      loadMenu().catch(() => {})
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-      loadOrders().catch(() => {})
+      setError(errorText(e))
     }
+    loadOrders().catch(() => {})
   }
+  const askCancel = (o: Order) =>
+    setAsking({
+      title: `ยกเลิกคิว ${o.order_no}?`,
+      detail: 'ร้านจะไม่ทำอาหารในบิลนี้ ถ้าโอนเงินไปแล้ว อย่าเพิ่งยกเลิก ให้ติดต่อร้านก่อน',
+      yes: 'ยกเลิกคิว',
+      no: 'เก็บไว้',
+      danger: true,
+      run: () => cancel(o),
+    })
 
-  if (!session) {
-    return <div className="center muted">{error || 'กำลังโหลด…'}</div>
-  }
+  if (!session || !shop) return <div className="blank">{error || 'กำลังโหลด…'}</div>
 
-  const activeOrders = orders.filter((o) => ACTIVE.includes(o.status))
+  // What the customer must act on (collect, pay) comes first.
+  const urgency = (o: Order) => ['READY', 'PENDING_PAYMENT', 'PREPARING', 'CONFIRMED'].indexOf(o.status) + (OPEN.includes(o.status) ? 0 : 9)
+  const bills = orders
+    .filter(
+      (o) =>
+        OPEN.includes(o.status) ||
+        (['CANCELLED', 'EXPIRED'].includes(o.status) && !hidden.includes(o.id) && now - Date.parse(o.updated_at) < SHOW_ENDED_MS),
+    )
+    .sort((a, b) => urgency(a) - urgency(b))
 
-  return (
-    <div className="customer">
-      <header className="topbar">
-        <h1>{SHOP_NAME}</h1>
-        {session.mode === 'dev' && <span className="badge warn">dev: {session.name}</span>}
-      </header>
+  const closedText = !shop.accepting_orders ? 'ร้านหยุดรับออเดอร์ชั่วคราว' : `ร้านปิดอยู่ เปิด ${hoursText(shop)}`
+  const errorNote = error && (
+    <p className="notice bad" role="alert">
+      {error}
+    </p>
+  )
+  const dialogs = asking && <Confirm question={asking} onClose={() => setAsking(null)} />
 
-      {session.mode === 'dev' && <DevChat />}
-
-      {error && (
-        <div className="alert" onClick={() => setError('')}>
-          {error}
-        </div>
-      )}
-
-      {activeOrders.map((o) => (
-        <section key={o.id} className={`order-card status-${o.status}`}>
-          <div className="order-head">
-            <span className="order-no">#{o.order_no}</span>
-            <span className="status-pill">{statusLabel[o.status]}</span>
-          </div>
-          <div className="pickup-line">รับเวลา {clock(o.pickup_at)} น.</div>
-          <ul className="order-items">
-            {o.items.map((it, i) => (
-              <li key={i}>
-                {it.qty}× {it.name}
-                {it.options.length > 0 && <span className="muted"> ({it.options.join(', ')})</span>}
-              </li>
-            ))}
-          </ul>
-          {o.status === 'PENDING_PAYMENT' && o.payment_method === 'promptpay' && <PayPanel order={o} />}
-          <div className="order-foot">
-            <span className="muted">
-              สั่งเมื่อ {timeOf(o.created_at)} ·{' '}
-              {o.payment_method === 'promptpay' ? (o.paid_at ? 'โอนพร้อมเพย์แล้ว' : 'โอนพร้อมเพย์') : 'จ่ายตอนรับ'}
-            </span>
-            <strong>{baht(o.total_satang)}</strong>
-          </div>
-          {(o.status === 'PENDING_PAYMENT' || (o.status === 'CONFIRMED' && o.payment_method === 'cash')) && (
-            <button className="link danger" onClick={() => cancel(o)}>
-              ยกเลิกออเดอร์
-            </button>
-          )}
-          {o.status === 'CONFIRMED' && o.payment_method === 'promptpay' && (
-            <p className="muted small">ชำระเงินแล้ว หากต้องการยกเลิกหรือขอคืนเงิน กรุณาติดต่อร้าน</p>
-          )}
-        </section>
-      ))}
-
-      {view === 'menu' ? (
-        <>
-          {!accepting && <div className="paused">ร้านหยุดรับออเดอร์ชั่วคราว ขออภัยในความไม่สะดวก</div>}
-          <h2>เมนู</h2>
-          <div className="menu">
-            {menu.map((m) => (
-              <MenuCard key={m.id} item={m} inCart={cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)} onAdd={add} />
-            ))}
-          </div>
-          {count > 0 && (
-            <button
-              className="cart-bar"
-              onClick={() => {
-                setView('cart')
-                window.scrollTo({ top: 0 }) // start the cart at its top, not mid-menu
-              }}
-            >
-              <span>ตะกร้า {count} รายการ</span>
-              <strong>{baht(total)} →</strong>
-            </button>
-          )}
-        </>
-      ) : (
-        <section className="cart">
-          {draftInfo && (
-            <div className="draft-banner">
-              <strong>ตะกร้านี้มาจากข้อความของคุณ</strong> ตรวจสอบรายการ จำนวน และเวลารับให้ถูกต้องก่อนกดยืนยัน ยังไม่ได้สั่งนะครับ
-              {draftInfo.skipped.map((s) => (
-                <div key={s} className="small warn-text">
-                  ⚠️ {s}
-                </div>
-              ))}
-            </div>
-          )}
-          <button
-            className="link"
-            onClick={() => {
-              setView('menu')
-              window.scrollTo({ top: 0 })
-            }}
-          >
-            ← เลือกเมนูเพิ่ม
+  if (view === 'cart') {
+    return (
+      <main className="customer">
+        <header className="sign">
+          <button className="round" onClick={() => go('home')} aria-label="กลับไปเมนู">
+            ‹
           </button>
-          <h2>ตะกร้า</h2>
+          <h1>ตรวจก่อนสั่ง</h1>
+        </header>
+        <section className="sheet-paper">
           {cart.map((l) => (
             <div key={l.key} className="cart-line">
               <div>
-                <div>{l.item.name}</div>
-                {l.options.length > 0 && <div className="muted small">{l.options.join(', ')}</div>}
+                <strong>{l.item.name}</strong>
+                {l.options.length > 0 && <em>{l.options.join(', ')}</em>}
+                <span className="soft">{baht(l.item.price_satang * l.qty)}</span>
               </div>
-              <div className="stepper">
-                <button onClick={() => changeQty(l.key, -1)}>−</button>
-                <span>{l.qty}</span>
-                <button onClick={() => changeQty(l.key, 1)} disabled={l.qty >= 20}>
-                  +
-                </button>
-              </div>
-              <div className="price">{baht(l.item.price_satang * l.qty)}</div>
+              <Stepper qty={l.qty} max={MAX_QTY} onChange={(d) => changeQty(l.key, d)} label={l.item.name} />
             </div>
           ))}
-          <div className="pickup">
-            <h2>เวลารับอาหาร</h2>
-            {!accepting ? (
-              <div className="paused">ร้านหยุดรับออเดอร์ชั่วคราว</div>
-            ) : slots.length === 0 ? (
-              <div className="paused">วันนี้ไม่มีช่วงเวลารับแล้ว (ร้านเปิด {hours})</div>
-            ) : (
-              <>
-                <div className="slot-grid">
-                  {slots.map((sl) => {
-                    const ok = fits(sl)
-                    return (
-                      <button
-                        key={sl.start}
-                        className={`slot ${chosen?.start === sl.start ? 'on' : ''}`}
-                        disabled={!ok}
-                        onClick={() => {
-                          setAttempt(null) // the customer chose a different time on purpose
-                          setPickup(sl.start)
-                        }}
-                      >
-                        {clock(sl.start)}
-                        {!ok && <small>{sl.remaining === 0 ? 'เต็ม' : 'ที่ไม่พอ'}</small>}
-                      </button>
-                    )
-                  })}
-                </div>
-                {pickupChanged && chosen && (
-                  <p className="small warn-text">ช่วงที่เลือกไว้เต็มแล้ว ระบบเปลี่ยนเป็น {clock(chosen.start)} น.</p>
-                )}
-                {!chosen && !attempt && <p className="small warn-text">ช่วงเวลาที่เหลือไม่พอสำหรับออเดอร์ขนาดนี้ ลองลดจำนวนจาน</p>}
-              </>
-            )}
-          </div>
-          <label className="note">
-            หมายเหตุถึงร้าน
+          {cart.length === 0 && <p>ยังไม่มีอาหารในบิล</p>}
+          <button className="text" onClick={() => go('home')}>
+            เลือกเมนูเพิ่ม
+          </button>
+
+          <label className="field">
+            <span>บอกร้านเพิ่ม (ไม่บังคับ)</span>
             <textarea
               value={note}
               maxLength={200}
+              rows={2}
+              placeholder="เช่น ขอช้อนส้อม แยกน้ำซุป"
               onChange={(e) => {
-                setAttempt(null)
                 setNote(e.target.value)
               }}
-              placeholder="เช่น แยกถุง, มารับ 12:15"
             />
           </label>
-          <div className="total">
-            <span>รวม</span>
-            <strong>{baht(total)}</strong>
-          </div>
+
           {methods.length > 1 ? (
-            <div className="pay-choice">
-              <h2>วิธีชำระเงิน</h2>
-              <div className="pay-options" role="radiogroup" aria-label="วิธีชำระเงิน">
-                {(
-                  [
-                    ['cash', 'จ่ายตอนรับ', 'ชำระที่ร้านตอนมารับอาหาร'],
-                    ['promptpay', 'โอนพร้อมเพย์', `สแกนจ่ายหลังกดสั่ง ภายใน ${payMins} นาที`],
-                  ] as const
-                ).map(([m, title, hint]) => (
-                  <button
-                    key={m}
-                    role="radio"
-                    aria-checked={payment === m}
-                    className={`pay-option ${payment === m ? 'on' : ''}`}
-                    onClick={() => {
-                      setAttempt(null) // a different way to pay is a different order
+            <fieldset className="field">
+              <legend>จ่ายเงิน</legend>
+              {(
+                [
+                  ['cash', 'จ่ายที่ร้าน', 'จ่ายตอนมารับอาหาร'],
+                  ['promptpay', 'โอนพร้อมเพย์', `สแกน QR หลังกดสั่ง ภายใน ${Math.round(shop.pay_within_secs / 60)} นาที`],
+                ] as const
+              ).map(([m, title, hint]) => (
+                <label key={m} className="choice">
+                  <input
+                    type="radio"
+                    name="payment"
+                    checked={payment === m}
+                    onChange={() => {
                       setMethod(m)
                     }}
-                  >
+                  />
+                  <span>
                     <strong>{title}</strong>
-                    <small>{hint}</small>
-                  </button>
-                ))}
-              </div>
-            </div>
+                    <span className="soft">{hint}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
           ) : (
-            <p className="muted small">ชำระเงินตอนมารับอาหาร</p>
+            <p className="soft">จ่ายเงินที่ร้านตอนมารับอาหาร</p>
           )}
-          {attempt && !submitting && (
-            <p className="small warn-text">
-              ออเดอร์ที่ส่งไปเมื่อสักครู่ยังไม่ทราบผล กดยืนยันอีกครั้งเพื่อตรวจสอบ ระบบจะไม่สั่งซ้ำ
-            </p>
-          )}
-          <button className="primary" disabled={submitting || cart.length === 0 || !submitAt} onClick={submit}>
-            {submitting
-              ? 'กำลังส่ง…'
-              : submitAt
-                ? `${payment === 'promptpay' ? 'สั่งและไปชำระเงิน' : 'ยืนยันสั่งอาหาร'} · รับ ${clock(submitAt)} น.`
-                : 'เลือกเวลารับอาหาร'}
-          </button>
         </section>
-      )}
-    </div>
-  )
-}
 
-function MenuCard({
-  item,
-  inCart,
-  onAdd,
-}: {
-  item: MenuItem
-  inCart: number
-  onAdd: (item: MenuItem, options: string[]) => void
-}) {
-  const [chosen, setChosen] = useState<string[]>([])
-  const soldOut = item.remaining === 0
-  const toggle = (o: string) => setChosen((c) => (c.includes(o) ? c.filter((x) => x !== o) : [...c, o]))
-
-  return (
-    <div className={`menu-card ${soldOut ? 'sold-out' : ''}`}>
-      <div className="menu-head">
-        <span className="menu-name">{item.name}</span>
-        <span className="menu-price">{baht(item.price_satang)}</span>
-      </div>
-      {item.remaining !== null && (
-        <div className={`small ${item.remaining <= 5 ? 'warn-text' : 'muted'}`}>
-          {soldOut ? 'หมดแล้ววันนี้' : `เหลือ ${item.remaining} ที่`}
+        <div className="dock">
+          {errorNote}
+          {!shop.open && !unsure && <p className="notice">{closedText}</p>}
+          <button className="main wide" disabled={submitting || cart.length === 0 || (!shop.open && !unsure)} onClick={submit}>
+            <span>{submitting ? 'กำลังส่ง…' : payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'}</span>
+            <span>{baht(total)}</span>
+          </button>
         </div>
-      )}
-      {item.options.length > 0 && !soldOut && (
-        <div className="chips">
-          {item.options.map((o) => (
-            <button key={o} className={`chip ${chosen.includes(o) ? 'on' : ''}`} onClick={() => toggle(o)}>
-              {o}
-            </button>
-          ))}
-        </div>
-      )}
-      <button
-        className="add"
-        disabled={soldOut}
-        onClick={() => {
-          onAdd(item, chosen)
-          setChosen([])
-        }}
-      >
-        {soldOut ? 'หมด' : inCart > 0 ? `+ เพิ่ม (มี ${inCart})` : '+ เพิ่ม'}
-      </button>
-    </div>
-  )
-}
-
-/**
- * Dev only: stands in for the LINE chat. Type what a customer would send and
- * see the reply the bot would push; the draft link opens in this page.
- */
-function DevChat() {
-  const [text, setText] = useState('')
-  const [reply, setReply] = useState('')
-  const [busy, setBusy] = useState(false)
-  const draftId = /draft=([0-9a-f-]{36})/.exec(reply)?.[1]
-
-  async function send() {
-    setBusy(true)
-    try {
-      setReply((await api.devChat(text)).reply)
-    } catch (e) {
-      setReply(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
+        {dialogs}
+      </main>
+    )
   }
 
   return (
-    <details className="dev-chat">
-      <summary>dev: จำลองแชท LINE</summary>
-      <div className="dev-chat-row">
-        <input value={text} maxLength={400} placeholder="เช่น กะเพราหมูกรอบ 2 ไม่เผ็ด ชาไทยเย็น 1 รับ 12:15" onChange={(e) => setText(e.target.value)} />
-        <button disabled={busy || !text.trim()} onClick={send}>
-          ส่ง
-        </button>
+    <main className="customer">
+      <header className="sign">
+        <div>
+          <h1>{SHOP_NAME}</h1>
+          <p>{!shop.open ? closedText : waiting ? `เปิด ${hoursText(shop)}` : shop.queue > 0 ? `ตอนนี้มี ${shop.queue} คิวรออยู่` : 'ไม่มีคิวรอ สั่งได้เลย'}</p>
+        </div>
+        {session.mode === 'dev' && <span className="tag">ทดสอบ: {session.name}</span>}
+      </header>
+
+      {errorNote}
+      {bills.length > 0 && (
+        <section className="bills" aria-label="คิวของคุณ">
+          {bills.map((o, i) => (
+            <Bill key={o.id} order={o} now={now} open={i === 0} onCancel={askCancel} onHide={() => setHidden((h) => [...h, o.id])} />
+          ))}
+          {!friend && (
+            <div className="notice friend">
+              <span>เพิ่มร้านเป็นเพื่อนในไลน์ก่อน ร้านถึงจะส่งข้อความบอกตอนอาหารเสร็จได้</span>
+              <button
+                className="main"
+                onClick={() =>
+                  addFriend()
+                    .then(isFriend)
+                    .then(setFriend)
+                    .catch(() => setError('เปิดหน้าเพิ่มเพื่อนไม่ได้ ค้นหาไลน์ของร้านแล้วกดเพิ่มเพื่อนเอง'))
+                }
+              >
+                เพิ่มเพื่อน
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="sheet-paper">
+        <h2>{bills.length > 0 ? 'สั่งเพิ่ม' : 'เมนู'}</h2>
+        {menu.length === 0 && <p className="soft">ร้านยังไม่ได้ลงเมนู</p>}
+        <ul className="menu">
+          {menu.map((m) => {
+            const soldOut = m.remaining === 0
+            const chosen = cart.filter((l) => l.item.id === m.id).reduce((s, l) => s + l.qty, 0)
+            return (
+              <li key={m.id}>
+                {/* The whole row is the button: a big target for a thumb. */}
+                <button disabled={soldOut} onClick={() => (m.options.length > 0 ? setPicking(m) : add(m, [], 1))}>
+                  <span className="dish">
+                    <span className="name">{m.name}</span>
+                    <span className="leader" aria-hidden="true" />
+                    <span className="price">{soldOut ? 'หมดแล้ว' : baht(m.price_satang)}</span>
+                    {!soldOut && m.remaining !== null && m.remaining <= 5 && <span className="few">เหลือ {m.remaining} ที่</span>}
+                  </span>
+                  {!soldOut && <span className={`add ${chosen > 0 ? 'has' : ''}`}>{chosen > 0 ? chosen : '+'}</span>}
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      </section>
+
+      {count > 0 && (
+        <div className="dock">
+          <button className="main wide" onClick={() => go('cart')}>
+            <span>ตรวจก่อนสั่ง ({count})</span>
+            <span>{baht(total)}</span>
+          </button>
+        </div>
+      )}
+      {picking && (
+        <DishSheet key={picking.id} item={picking} onClose={() => setPicking(null)} onAdd={(options, qty) => add(picking, options, qty)} />
+      )}
+      {dialogs}
+    </main>
+  )
+}
+
+function headline(o: Order): [string, string] {
+  switch (o.status) {
+    case 'PENDING_PAYMENT':
+      return ['โอนเงินเพื่อยืนยันคิว', 'ร้านจะเริ่มทำเมื่อเห็นเงินเข้า']
+    case 'CONFIRMED':
+      return ['ส่งถึงร้านแล้ว', 'รอร้านกดรับสักครู่']
+    case 'PREPARING':
+      return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', 'ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก']
+    case 'READY':
+      return ['เสร็จแล้ว มารับได้เลย', 'บอกเลขคิวนี้ที่ร้าน']
+    case 'EXPIRED':
+      return ['หมดเวลาโอนเงิน', 'ร้านไม่ได้ทำคิวนี้ ถ้าโอนไปแล้วให้ติดต่อร้าน']
+    default:
+      return ['คิวนี้ถูกยกเลิกแล้ว', 'ร้านไม่ได้ทำคิวนี้ สอบถามร้านได้']
+  }
+}
+
+/** The customer's bill: white while they wait, green when the food is ready. */
+function Bill({ order: o, now, open, onCancel, onHide }: { order: Order; now: number; open: boolean; onCancel: (o: Order) => void; onHide: () => void }) {
+  const [title, hint] = headline(o)
+  const ended = !OPEN.includes(o.status)
+  const unpaid = o.status === 'PENDING_PAYMENT'
+  const slow = o.status === 'CONFIRMED' && now - Date.parse(o.created_at) > SLOW_ACK_MS
+  const pay = o.payment_method === 'cash' ? 'จ่ายที่ร้าน' : o.paid_at ? 'โอนแล้ว' : 'รอโอน'
+  return (
+    <article className={`bill ${o.status === 'READY' ? 'ready' : ended ? 'ended' : ''}`}>
+      <div className="bill-top">
+        <div className="queue">
+          <span>คิว</span>
+          <strong>{o.order_no}</strong>
+        </div>
+        <div aria-live="polite">
+          <h2>{title}</h2>
+          <p>{slow ? 'ร้านยังไม่กดรับ โทรหรือทักหาร้านเพื่อยืนยัน' : hint}</p>
+        </div>
       </div>
-      {reply && <pre className="dev-chat-reply">{reply}</pre>}
-      {draftId && <a href={`?draft=${draftId}`}>เปิดตะกร้าจากลิงก์นี้</a>}
-    </details>
+      {unpaid && <Pay order={o} />}
+      {ended ? (
+        <button className="text" onClick={onHide}>
+          เก็บบิลนี้
+        </button>
+      ) : (
+        <details open={open || undefined}>
+          <summary>
+            <span>รายการอาหาร</span>
+            <span>
+              {baht(o.total_satang)} {pay}
+            </span>
+          </summary>
+          <Lines items={o.items} />
+          {o.note && <p className="note">{o.note}</p>}
+          {(unpaid || o.status === 'CONFIRMED') && (
+            <button className="text" onClick={() => onCancel(o)}>
+              ยกเลิกคิว
+            </button>
+          )}
+        </details>
+      )}
+    </article>
   )
 }
 
 /** The QR and countdown for a PromptPay order that is waiting for the transfer. */
-function PayPanel({ order }: { order: Order }) {
-  const deadline = order.pay_by ? new Date(order.pay_by).getTime() : 0
+function Pay({ order }: { order: Order }) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
-  const left = Math.max(0, Math.floor((deadline - now) / 1000))
-  const mmss = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`
-
+  const left = Math.max(0, Math.floor((Date.parse(order.pay_by ?? '') - now) / 1000)) || 0
   return (
-    <div className="pay-panel">
-      {order.pay_qr ? (
-        <div className="qr">
-          <QRCodeSVG value={order.pay_qr} size={208} marginSize={2} />
-        </div>
-      ) : (
-        <p className="muted small">ไม่พบ QR กรุณาติดต่อร้าน</p>
-      )}
-      <div className="pay-amount">{baht(order.total_satang)}</div>
-      <p className="small muted">
-        สแกนด้วยแอปธนาคาร (หรือแคปหน้าจอแล้วเลือกรูปในแอป) ยอดจะถูกกรอกให้ครบ
-        <br />
-        จ่ายแล้วรอสักครู่ ร้านจะยืนยันและหน้านี้จะอัปเดตเอง
+    <div className="pay">
+      {order.pay_qr ? <QRCodeSVG value={order.pay_qr} size={208} marginSize={2} /> : <p>ไม่มี QR ติดต่อร้านเพื่อขอวิธีโอน</p>}
+      <strong className="amount">{baht(order.total_satang)}</strong>
+      <p>แคปหน้าจอ แล้วเลือกรูปในแอปธนาคาร ยอดเงินจะขึ้นให้เอง</p>
+      <p className={left <= 60 ? 'urgent' : ''}>
+        {left > 0 ? `โอนภายใน ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} นาที` : 'หมดเวลาแล้ว อย่าเพิ่งโอน'}
       </p>
-      <div className={`countdown ${left <= 60 ? 'urgent' : ''}`}>
-        {left > 0 ? `ชำระภายใน ${mmss} นาที` : 'หมดเวลาแล้ว กำลังตรวจสอบ…'}
-      </div>
     </div>
+  )
+}
+
+/** Options and quantity for one dish. */
+function DishSheet({ item, onClose, onAdd }: { item: MenuItem; onClose: () => void; onAdd: (options: string[], qty: number) => void }) {
+  const [chosen, setChosen] = useState<string[]>([])
+  const [qty, setQty] = useState(1)
+  return (
+    <Sheet title={item.name} onClose={onClose}>
+      <div className="options">
+        {item.options.map((o) => (
+          <label key={o} className="choice">
+            <input
+              type="checkbox"
+              checked={chosen.includes(o)}
+              onChange={() => setChosen((c) => (c.includes(o) ? c.filter((x) => x !== o) : [...c, o]))}
+            />
+            <span>{o}</span>
+          </label>
+        ))}
+      </div>
+      <div className="sheet-foot">
+        <Stepper qty={qty} min={1} max={Math.min(MAX_QTY, item.remaining ?? MAX_QTY)} onChange={(d) => setQty((q) => q + d)} label={item.name} />
+        <button
+          className="main wide grow"
+          onClick={() => {
+            onAdd(chosen, qty)
+            onClose()
+          }}
+        >
+          <span>ใส่บิล</span>
+          <span>{baht(item.price_satang * qty)}</span>
+        </button>
+      </div>
+    </Sheet>
   )
 }
