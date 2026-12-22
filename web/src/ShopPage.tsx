@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopSettings, type Status } from './api'
+import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
+import SalesPage from './SalesPage'
 import { Confirm, Lines, Switch, type Question } from './ui'
 
 const TABS = [
   ['kitchen', 'ครัว'],
   ['menu', 'เมนู'],
+  ['sales', 'ยอดขาย'], // only for the owner
   ['shop', 'ร้าน'],
 ] as const
 
@@ -225,7 +228,7 @@ export default function ShopPage() {
   const askCancel = (o: Order) =>
     setAsking({
       title: `ยกเลิกคิว ${o.order_no}?`,
-      detail: `ร้านจะส่งไลน์บอกลูกค้าว่ายกเลิก${o.paid_at ? ' และร้านต้องคืนเงินให้ลูกค้าเอง' : ''}`,
+      detail: `ร้านจะส่งไลน์บอกลูกค้าว่ายกเลิก${o.paid_at ? ' และร้านต้องคืนเงินให้ลูกค้าเอง' : o.claimed_at ? ' ลูกค้าแจ้งว่าโอนแล้ว ถ้าเงินเข้ามาแล้วร้านต้องคืนเอง' : ''}`,
       yes: 'ยกเลิกคิว',
       no: 'ทำต่อ',
       danger: true,
@@ -235,10 +238,19 @@ export default function ShopPage() {
   const askPaid = (o: Order) =>
     setAsking({
       title: `เงินคิว ${o.order_no} เข้าแล้ว?`,
-      detail: `ดูในแอปธนาคารของร้านว่ามียอด ${baht(o.total_satang)} เข้าจริง อย่าดูจากสลิปอย่างเดียว`,
+      detail: `ดูในแอปธนาคารของร้านว่ามียอด ${baht(o.total_satang)} เข้าจริง อย่าดูจากสลิปอย่างเดียว${o.customer_name ? ` ผู้สั่งใช้ชื่อไลน์ว่า ${o.customer_name} ซึ่งอาจไม่ตรงกับชื่อบัญชี` : ''}`,
       yes: 'เงินเข้าแล้ว เริ่มทำ',
       no: 'ยังไม่เข้า',
       run: () => move(o, 'PREPARING'),
+    })
+
+  const askNotPaid = (o: Order) =>
+    setAsking({
+      title: `ไม่พบเงินคิว ${o.order_no}?`,
+      detail: `ร้านจะส่งไลน์บอกลูกค้าให้ส่งสลิปในแชท คิวนี้ยังไม่ถูกยกเลิก ลูกค้ามีเวลาอีก 15 นาที`,
+      yes: 'ไม่พบเงิน แจ้งลูกค้า',
+      no: 'ขอดูอีกที',
+      run: () => act(o, () => api.shopNotPaid(o.id)),
     })
 
   async function changeShop(patch: Parameters<typeof api.shopUpdateSettings>[0]) {
@@ -261,6 +273,16 @@ export default function ShopPage() {
     }
   }
 
+  // One wrong tap here would silence the kitchen, so ask.
+  const askLogout = () =>
+    setAsking({
+      title: 'ออกจากระบบ?',
+      detail: 'เครื่องนี้จะไม่ขึ้นออเดอร์ใหม่และไม่มีเสียงเตือน จนกว่าจะใส่ PIN อีกครั้ง',
+      yes: 'ออกจากระบบ',
+      no: 'อยู่ต่อ',
+      run: logout,
+    })
+
   if (authed === null) return <div className="blank">กำลังเชื่อมต่อ ถ้าค้างนานให้ตรวจอินเทอร์เน็ตของเครื่องนี้</div>
   if (!authed) return <PinLogin onDone={() => setAuthed(null)} />
 
@@ -274,15 +296,30 @@ export default function ShopPage() {
   return (
     <main className="shop">
       <header className="bar">
-        <span className="time">{clock(new Date(now).toISOString())}</span>
+        <div className="now">
+          <span className="time">{clock(new Date(now).toISOString())}</span>
+          <span className={`link-state ${live ? '' : 'off'}`}>{live ? 'อัปเดตสด' : 'กำลังต่อใหม่…'}</span>
+        </div>
         <nav>
-          {TABS.map(([key, label]) => (
+          {TABS.filter(([key]) => key !== 'sales' || shop?.is_owner).map(([key, label]) => (
             <button key={key} aria-current={tab === key ? 'page' : undefined} onClick={() => setTab(key)}>
+              <Icon name={key} />
               {label}
+              {key === 'kitchen' && fresh.length > 0 && (
+                <span className="count" aria-label={`ออเดอร์ใหม่ ${fresh.length} คิว`}>
+                  {fresh.length}
+                </span>
+              )}
             </button>
           ))}
         </nav>
-        <span className={`link-state ${live ? '' : 'off'}`}>{live ? 'เชื่อมต่ออยู่' : 'กำลังเชื่อมต่อ…'}</span>
+        <div className="account">
+          {shop && <span>{shop.is_owner ? 'เจ้าของร้าน' : 'พนักงาน'}</span>}
+          <button onClick={askLogout}>
+            <Icon name="logout" />
+            ออกจากระบบ
+          </button>
+        </div>
       </header>
 
       {muted && (
@@ -319,7 +356,8 @@ export default function ShopPage() {
       )}
 
       {tab === 'menu' && <MenuAdmin />}
-      {tab === 'shop' && shop && <Settings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} onLogout={logout} />}
+      {tab === 'sales' && <SalesPage />}
+      {tab === 'shop' && shop && <Settings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} />}
       {tab === 'kitchen' && (
         <>
           {fresh.length > 0 && (
@@ -332,6 +370,19 @@ export default function ShopPage() {
                       <button className="main big" onClick={() => move(o, 'PREPARING')}>
                         รับออเดอร์
                       </button>
+                    ) : o.claimed_at ? (
+                      // No "seen" button here: it rings until the shop has decided about the money.
+                      <>
+                        <p className="claim">
+                          ลูกค้าแจ้งว่าโอนแล้วเมื่อ {clock(o.claimed_at)} เช็คยอด {baht(o.total_satang)} ในแอปธนาคาร
+                        </p>
+                        <button className="main big" onClick={() => askPaid(o)}>
+                          เงินเข้าแล้ว
+                        </button>
+                        <button className="quiet" onClick={() => askNotPaid(o)}>
+                          ไม่พบเงิน
+                        </button>
+                      </>
                     ) : (
                       <button className="main big" onClick={() => seen(o)}>
                         รับทราบ รอเงินเข้า
@@ -353,8 +404,9 @@ export default function ShopPage() {
                   <div key={o.id} className="slip">
                     <strong className="no">{o.order_no}</strong>
                     <span className="grow">
+                      {o.customer_name && <span className="who">{o.customer_name}</span>}
                       {o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}
-                      <span className={left <= 2 ? 'urgent' : 'soft'}>{left > 0 ? `เหลือเวลาโอน ${left} นาที` : 'หมดเวลาโอนแล้ว'}</span>
+                      <span className={left <= 2 ? 'urgent' : 'soft'}>{o.denied_at && 'แจ้งลูกค้าแล้วว่าไม่พบเงิน '}{left > 0 ? `เหลือเวลาโอน ${left} นาที` : 'หมดเวลาโอนแล้ว'}</span>
                     </span>
                     <button className="text" onClick={() => askCancel(o)}>
                       ยกเลิก
@@ -406,6 +458,7 @@ export default function ShopPage() {
                 <article key={o.id} className="pickup">
                   <strong className="no">{o.order_no}</strong>
                   <div>
+                    {o.customer_name && <span className="who">{o.customer_name}</span>}
                     {oldOrderDate(o, now) && <span className="urgent">ค้างจาก {oldOrderDate(o, now)}</span>}
                     <span className="soft">{o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}</span>
                     <span>{o.payment_method === 'cash' ? `เก็บเงิน ${baht(o.total_satang)}` : 'จ่ายแล้ว'}</span>
@@ -421,6 +474,7 @@ export default function ShopPage() {
               ))}
             </section>
           </div>
+          <Expired changed={orders.map((o) => o.id).join()} onPaid={askPaid} />
         </>
       )}
       {asking && <Confirm question={asking} onClose={() => setAsking(null)} />}
@@ -435,6 +489,49 @@ function Notice({ order: o }: { order: Order }) {
   return <span className="soft">กำลังส่งไลน์…</span>
 }
 
+/** Orders that ran out of time. If the money did arrive, the shop brings one back from here. */
+function Expired({ changed, onPaid }: { changed: string; onPaid: (o: Order) => void }) {
+  const [open, setOpen] = useState(false) // asked for only when somebody looks
+  const [list, setList] = useState<Order[] | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!open) return
+    let stopped = false
+    api.shopExpired().then(
+      ({ orders }) => {
+        if (stopped) return
+        setList(orders)
+        setError('')
+      },
+      (e) => !stopped && setError(errorText(e)),
+    )
+    return () => {
+      stopped = true
+    }
+  }, [open, changed])
+  return (
+    <details className="expired" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>คิวที่หมดเวลาโอนใน 24 ชั่วโมง</summary>
+      <p className="soft">ถ้าเจอเงินเข้าทีหลัง กดเงินเข้าแล้ว คิวจะกลับไปที่ต้องทำและลูกค้าได้ไลน์บอก</p>
+      {error && <p className="urgent">{error}</p>}
+      {list?.length === 0 && <p>ไม่มีคิวที่หมดเวลา</p>}
+      {list?.map((o) => (
+        <div key={o.id} className="slip">
+          <strong className="no">{o.order_no}</strong>
+          <span className="grow">
+            {o.customer_name && <span className="who">{o.customer_name}</span>}
+            {o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}
+            <span className="soft">สั่งเมื่อ {clock(o.created_at)}</span>
+          </span>
+          <button className="quiet" onClick={() => onPaid(o)}>
+            เงินเข้าแล้ว {baht(o.total_satang)}
+          </button>
+        </div>
+      ))}
+    </details>
+  )
+}
+
 function Ticket({ order: o, now, onCancel, children }: { order: Order; now: number; onCancel: (o: Order) => void; children: React.ReactNode }) {
   const waited = Math.max(0, Math.floor((now - Date.parse(o.created_at)) / 60_000))
   const pay = o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : o.paid_at ? 'จ่ายแล้ว' : 'ยังไม่จ่าย'
@@ -444,6 +541,7 @@ function Ticket({ order: o, now, onCancel, children }: { order: Order; now: numb
         <strong className="no">{o.order_no}</strong>
         <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{oldOrderDate(o, now) ? `ค้างจาก ${oldOrderDate(o, now)}` : waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>
       </header>
+      {o.customer_name && <p className="who">{o.customer_name}</p>}
       <Lines items={o.items} />
       {o.note && <p className="note">{o.note}</p>}
       <footer>
@@ -469,13 +567,11 @@ function Settings({
   onChange,
   muted,
   onMute,
-  onLogout,
 }: {
   shop: ShopSettings
   onChange: (patch: Parameters<typeof api.shopUpdateSettings>[0]) => Promise<void>
   muted: boolean
   onMute: (muted: boolean) => void
-  onLogout: () => void
 }) {
   const [from, setFrom] = useState(minuteToClock(shop.open_minute))
   const [to, setTo] = useState(minuteToClock(shop.close_minute))
@@ -529,17 +625,6 @@ function Settings({
             ลองเสียง
           </button>
         )}
-      </section>
-      <section>
-        <div className="row">
-          <div>
-            <h2>เข้าใช้ในฐานะ{shop.is_owner ? 'เจ้าของร้าน' : 'พนักงาน'}</h2>
-            <p className="soft">{shop.is_owner ? 'แก้เมนู รูป และราคาได้' : 'ถ้าจะแก้เมนู รูป หรือราคา ให้ออกแล้วเข้าด้วย PIN เจ้าของร้าน'}</p>
-          </div>
-          <button className="quiet" onClick={onLogout}>
-            ออกจากระบบ
-          </button>
-        </div>
       </section>
     </div>
   )

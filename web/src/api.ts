@@ -41,12 +41,15 @@ export type PaymentMethod = 'cash' | 'promptpay'
 export interface Order {
   id: string
   order_no: string
+  customer_name: string // in LINE; '' when not known
   status: Status
   total_satang: number
   note: string
   payment_method: PaymentMethod
   pay_by?: string // PromptPay orders waiting for the transfer: expires at this time
   paid_at?: string
+  claimed_at?: string // the customer says the transfer is made; the shop has to look
+  denied_at?: string // the shop looked and found no money
   seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   idempotency_key?: string // customer only: the key of the cart it came from
@@ -67,6 +70,25 @@ export interface ShopStatus {
 
 /** What the shop's own screens get. */
 export type ShopSettings = ShopStatus & { is_owner: boolean }
+
+export type Period = 'day' | 'week' | 'month'
+export interface Tally {
+  orders: number
+  satang: number
+}
+/** Money the shop has: cash orders handed over and transfers it has seen, without cancelled ones. */
+export interface Sales extends Tally {
+  period: Period
+  from: string // shop days "2026-12-14", both included
+  to: string
+  today: string
+  cash_satang: number
+  promptpay_satang: number
+  waiting: Tally // cash orders not handed over yet, not counted
+  previous: Tally & { from: string; to: string }
+  slots: (Tally & { slot: string })[] // hours of a day ("9"), otherwise days
+  dishes: { menu_item_id: number; name: string; qty: number; satang: number }[] // best seller first
+}
 
 export interface CartLine {
   menu_item_id: number
@@ -157,7 +179,11 @@ export const api = {
       { items, note, payment_method: payment, expected_total_satang: expectedTotal },
       { 'Idempotency-Key': idempotencyKey },
     ),
+  /** Orders that are over, newest first. `before` is the last one already shown. */
+  myHistory: (before?: string) =>
+    request<{ orders: Order[]; more: boolean }>('GET', `/api/orders/history${before ? `?before=${before}` : ''}`),
   myOrders: () => request<{ orders: Order[] }>('GET', '/api/orders/mine'),
+  claimPaid: (id: string) => request<Order>('POST', `/api/orders/${id}/paid`),
   cancelOrder: (id: string) => request<Order>('POST', `/api/orders/${id}/cancel`),
 
   shopLogin: (pin: string) => request<void>('POST', '/api/shop/login', { pin }), // the PIN decides: staff or owner
@@ -165,6 +191,8 @@ export const api = {
   shopOrders: () => request<{ orders: Order[] }>('GET', '/api/shop/orders'),
   shopSetStatus: (id: string, status: Status) =>
     request<Order>('PATCH', `/api/shop/orders/${id}`, { status }),
+  shopNotPaid: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/not-paid`),
+  shopExpired: () => request<{ orders: Order[] }>('GET', '/api/shop/orders/expired'),
   shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
   shopSettings: () => request<ShopSettings>('GET', '/api/shop/settings'),
   shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute'>>) =>
@@ -174,6 +202,8 @@ export const api = {
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
 
   // Only for who logged in with the owner's PIN.
+  ownerSales: (period: Period, date: string) =>
+    request<Sales>('GET', `/api/shop/sales?period=${period}${date && `&date=${date}`}`),
   ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
   ownerUpdateMenu: (id: number, input: MenuInput) => request<MenuItem>('PUT', `/api/shop/menu/${id}`, input),
   ownerDeleteMenu: (id: number) => request<MenuItem>('DELETE', `/api/shop/menu/${id}`),

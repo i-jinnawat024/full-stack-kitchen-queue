@@ -1,7 +1,10 @@
 import liff from '@line/liff'
 import { ApiError, setAuthHeaders } from './api'
 
-const LIFF_ID = import.meta.env.VITE_LIFF_ID as string | undefined
+// LINE refuses to log anyone in on localhost, so there it is always the dev login.
+// That is safe: only a server started with DEV_AUTH accepts it, and never on a public address.
+const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
+const LIFF_ID = isLocal ? undefined : (import.meta.env.VITE_LIFF_ID as string | undefined)
 
 export interface Session {
   mode: 'liff' | 'dev'
@@ -13,7 +16,7 @@ export interface Session {
  * Customer login.
  * - With VITE_LIFF_ID: LIFF login, then every API call carries the LINE ID
  *   token, which the server verifies with LINE.
- * - Without it (dev): you are "dev-user", or ?devUser=alice to act as
+ * - Without it, or on localhost (dev): you are "dev-user", or ?devUser=alice to act as
  *   another customer, so you can test several customers in different tabs.
  */
 export async function initCustomerAuth(): Promise<Session> {

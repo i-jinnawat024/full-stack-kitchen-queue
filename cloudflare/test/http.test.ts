@@ -79,6 +79,14 @@ describe('customers', () => {
     expect((await api(`/api/orders/${o.id}`, { user: 'UB' })).status).toBe(404)
     expect(await (await api('/api/orders/mine', { user: 'UB' })).json()).toEqual({ orders: [] })
     expect((await api('/api/orders/mine')).status).toBe(401)
+
+    const history = async (user: string) => (await api('/api/orders/history', { user })).json()
+    expect(await history('UA')).toEqual({ orders: [], more: false }) // still being made
+    await api(`/api/orders/${o.id}/cancel`, { method: 'POST', user: 'UA' })
+    expect(await history('UA')).toMatchObject({ orders: [{ id: o.id, status: 'CANCELLED' }], more: false })
+    expect(JSON.stringify(await history('UA'))).not.toContain('line_user_id')
+    expect(await history('UB')).toEqual({ orders: [], more: false })
+    expect((await api('/api/orders/history')).status).toBe(401)
   })
   it('get the PromptPay QR only while it waits for payment', async () => {
     const id = await inShop((s) => dish(s))
@@ -132,6 +140,18 @@ describe('customers', () => {
     expect((await mine('ends-soon')).status).toBe(401) // never longer than LINE said
     line.mockRejectedValue(new Error('LINE is down'))
     expect((await mine('someone-else')).status).toBe(503) // not 401: nobody said they are not a customer
+  })
+  it('are named to the kitchen by LINE, not by the page', async () => {
+    env.LINE_LOGIN_CHANNEL_ID = '123'
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ sub: 'U-real', name: 'Nok', exp: Date.now() / 1000 + 3600 }))
+    const id = await inShop((s) => dish(s))
+    const send = (over: object) => api('/api/orders', {
+      method: 'POST', headers: { Authorization: 'Bearer named', 'Idempotency-Key': 'named-order' },
+      body: { items: [{ menu_item_id: id, qty: 1, options: [] }], ...over },
+    })
+    expect(await errorCode(await send({ customer_name: 'Boss' }))).toBe('bad_json')
+    expect(await (await send({})).json()).toMatchObject({ customer_name: 'Nok' })
   })
   it('cancel only their own order', async () => {
     const id = await inShop((s) => dish(s))
@@ -216,7 +236,7 @@ describe('the kitchen screen', () => {
     const calls: [string, string, unknown][] = [
       ['POST', '/api/shop/menu', input], ['PUT', `/api/shop/menu/${id}`, input], ['DELETE', `/api/shop/menu/${id}`, undefined],
       ['POST', `/api/shop/menu/${id}/restore`, undefined], ['PUT', '/api/shop/menu-order', { ids: [id] }],
-      ['PUT', `/api/shop/menu/${id}/photo`, JPEG], ['DELETE', `/api/shop/menu/${id}/photo`, undefined],
+      ['GET', '/api/shop/sales', undefined], ['PUT', `/api/shop/menu/${id}/photo`, JPEG], ['DELETE', `/api/shop/menu/${id}/photo`, undefined],
     ]
     const stolen = `${staff}; ${staff.replace('shop_session', 'owner_session')}` // their own cookie under the owner's name
     for (const [method, path, body] of calls) {
@@ -227,9 +247,15 @@ describe('the kitchen screen', () => {
     const boss = await ownerCookie()
     const done: number[] = []
     for (const [method, path, body] of calls) done.push((await api(path, { method, body, cookie: boss })).status)
-    expect(done).toEqual([201, 200, 200, 200, 204, 200, 200])
+    expect(done).toEqual([201, 200, 200, 200, 204, 200, 200, 200])
     expect(await (await api('/api/shop/menu', { cookie: boss })).json()).toMatchObject({ is_owner: true })
     expect((await api(`/api/shop/menu/${id}`, { method: 'PATCH', body: { is_available: false }, cookie: staff })).status).toBe(200)
+  })
+  it('refuses a sales period that does not exist', async () => {
+    const cookie = await ownerCookie()
+    for (const q of ['period=year', 'date=2036-02-30', 'date=today', 'date=']) {
+      expect([q, (await api(`/api/shop/sales?${q}`, { cookie })).status]).toEqual([q, 400])
+    }
   })
   it('gives customers the photo of a dish', async () => {
     const id = await inShop((s) => dish(s))
@@ -282,6 +308,20 @@ describe('the kitchen screen', () => {
     await runDurableObjectAlarm(shopStub()) // expires it
     await vi.waitFor(() => expect(got).toEqual(['changed']))
     ws.close()
+  })
+  it('settles a transfer the customer reported', async () => {
+    const id = await inShop((s) => dish(s))
+    const o = (await (await order('UA', 'key-1-xx', id, 1, { payment_method: 'promptpay' })).json()) as Order
+    const cookie = await shopCookie()
+    const claim = (user?: string) => api(`/api/orders/${o.id}/paid`, { method: 'POST', user })
+    expect([(await claim()).status, (await claim('UB')).status]).toEqual([401, 404])
+    expect(await (await claim('UA')).json()).toMatchObject({ claimed_at: iso(at(11)) })
+    const notPaid = (c?: string) => api(`/api/shop/orders/${o.id}/not-paid`, { method: 'POST', cookie: c })
+    expect((await notPaid()).status).toBe(401)
+    expect(await (await notPaid(cookie)).json()).toMatchObject({ denied_at: iso(at(11)), pay_by: iso(at(11, 15)) })
+    expect((await api('/api/shop/orders/expired')).status).toBe(401)
+    await inShop((s) => void s.transition(o.id, 'EXPIRED', { kind: 'system' }))
+    expect(await (await api('/api/shop/orders/expired', { cookie })).json()).toMatchObject({ orders: [{ id: o.id }] })
   })
   it('works through an order from new to picked up', async () => {
     const id = await inShop((s) => dish(s))

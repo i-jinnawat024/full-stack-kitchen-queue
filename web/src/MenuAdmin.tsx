@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, baht, errorText, photoUrl, type MenuItem, type MenuInput } from './api'
 import { shrinkPhoto } from './photo'
 import { Confirm, Sheet, Switch } from './ui'
+import { EmptyPlate } from './art'
 
 /**
  * The menu tab. Anyone in the kitchen can mark a dish sold out; only who logged
@@ -184,6 +185,7 @@ function DishForm({
   const [limit, setLimit] = useState(String(item?.daily_limit ?? ''))
   const [error, setError] = useState('')
   const [deleting, setDeleting] = useState(false)
+  const [removing, setRemoving] = useState<string | null>(null) // the option being asked about
   const [photo, setPhoto] = useState<PhotoChange>(undefined)
   const [preview, setPreview] = useState('') // address of the new photo, only in this browser
   useEffect(() => {
@@ -249,91 +251,130 @@ function DishForm({
   }
 
   return (
-    <Sheet title={item ? 'แก้ไขเมนู' : 'เพิ่มเมนู'} onClose={onClose}>
-      <form onSubmit={submit}>
-        <label className="field">
-          <span>ชื่อเมนู</span>
-          <input value={name} maxLength={60} required onChange={(e) => setName(e.target.value)} />
-        </label>
-        <label className="field">
-          <span>ราคา (บาท)</span>
-          <input className="short" inputMode="decimal" value={price} required onChange={(e) => setPrice(e.target.value)} />
-        </label>
-
-        <div className="field">
-          <span>รูปอาหาร (ไม่บังคับ)</span>
-          {picture && <img className="photo" src={picture} alt="รูปที่ลูกค้าจะเห็น" />}
-          <div className="actions">
-            {/* The label is the button: the browser's own file button cannot be translated. */}
-            <label className="quiet file">
-              {picture ? 'เปลี่ยนรูป' : 'เลือกรูป'}
-              <input id="dish-photo" type="file" accept="image/*" onChange={choosePhoto} />
-            </label>
-            {picture && (
-              <button type="button" className="text" onClick={() => setPhoto(null)}>
-                เอารูปออก
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="dish-option">ตัวเลือกให้ลูกค้า ไม่คิดเงินเพิ่ม เช่น ไม่เผ็ด</label>
-          {options.length > 0 && (
-            <div className="chips">
-              {options.map((o) => (
-                <button key={o} type="button" onClick={() => setOptions(options.filter((x) => x !== o))} aria-label={`เอา ${o} ออก`}>
-                  {o} ×
+    <>
+      <Sheet title={item ? 'แก้ไขเมนู' : 'เพิ่มเมนู'} onClose={onClose}>
+        <form className="dish-form" onSubmit={submit}>
+          {/* Laid out like the customer's menu: photo, name, price. */}
+          <div className="dish-card">
+            <div className="dish-photo">
+              <label className="file">
+                {picture ? <img src={picture} alt="รูปที่ลูกค้าจะเห็น" /> : <EmptyPlate />}
+                <span>{picture ? 'เปลี่ยนรูป' : 'ใส่รูป'}</span>
+                <input type="file" accept="image/*" onChange={choosePhoto} />
+              </label>
+              {picture && (
+                <button type="button" className="text" onClick={() => setPhoto(null)}>
+                  เอารูปออก
                 </button>
-              ))}
+              )}
             </div>
+            <div className="grow">
+              <label className="field">
+                <span>ชื่อเมนู</span>
+                <input value={name} maxLength={60} required onChange={(e) => setName(e.target.value)} />
+              </label>
+              <label className="field">
+                <span>ราคา</span>
+                <span className="unit">
+                  <input inputMode="decimal" value={price} required onChange={(e) => setPrice(e.target.value)} />
+                  บาท
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <section>
+            <h3 id="dish-options">ตัวเลือกให้ลูกค้า</h3>
+            <p className="soft">ลูกค้าเลือกได้หลายอย่าง ไม่คิดเงินเพิ่ม</p>
+            {options.length > 0 && (
+              <ul className="dish-options">
+                {options.map((o) => (
+                  <li key={o}>
+                    <span className="grow">{o}</span>
+                    <button type="button" className="text" onClick={() => setRemoving(o)} aria-label={`ลบตัวเลือก ${o}`}>
+                      ลบ
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="actions">
+              <input
+                aria-labelledby="dish-options"
+                placeholder="เช่น ไม่เผ็ด"
+                value={option}
+                maxLength={40}
+                onChange={(e) => setOption(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter also confirms a keyboard suggestion; leave that alone.
+                  if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
+                  e.preventDefault() // add the option, do not submit the form
+                  addOption()
+                }}
+              />
+              <button type="button" className="quiet" disabled={!option.trim()} onClick={addOption}>
+                เพิ่ม
+              </button>
+            </div>
+          </section>
+
+          <section>
+            <div className="row">
+              <div>
+                <h3>จำกัดจำนวนต่อวัน</h3>
+                <p className="soft">ขายครบแล้วเมนูจะขึ้นว่าหมดเอง</p>
+              </div>
+              <Switch on={limited} label="จำกัดจำนวนต่อวัน" onChange={() => setLimited(!limited)} />
+            </div>
+            {limited && (
+              <label className="unit">
+                ขายวันละ
+                <input inputMode="numeric" value={limit} onChange={(e) => setLimit(e.target.value)} />
+                ที่{item ? ` วันนี้ขายไป ${item.sold_today}` : ''}
+              </label>
+            )}
+          </section>
+
+          {item && (
+            <section>
+              <div className="row">
+                <div>
+                  <h3>เลิกขายเมนูนี้</h3>
+                  <p className="soft">ลูกค้าจะไม่เห็นอีก นำกลับมาได้ภายหลัง</p>
+                </div>
+                <button type="button" className="quiet danger" disabled={busy} onClick={() => setDeleting(true)}>
+                  ลบเมนู
+                </button>
+              </div>
+            </section>
           )}
-          <div className="actions">
-            <input
-              id="dish-option"
-              value={option}
-              maxLength={40}
-              onChange={(e) => setOption(e.target.value)}
-              onKeyDown={(e) => {
-                // Enter also confirms a keyboard suggestion; leave that alone.
-                if (e.key !== 'Enter' || e.nativeEvent.isComposing) return
-                e.preventDefault() // add the option, do not submit the form
-                addOption()
-              }}
-            />
-            <button type="button" className="quiet" disabled={!option.trim()} onClick={addOption}>
-              เพิ่ม
+
+          <div className="dish-save">
+            {error && (
+              <p className="urgent" role="alert">
+                {error}
+              </p>
+            )}
+            <button className="main big" disabled={busy}>
+              {busy ? 'กำลังบันทึก…' : item ? 'บันทึก' : 'เพิ่มเมนู'}
             </button>
           </div>
-        </div>
-
-        <label className="choice">
-          <input type="checkbox" checked={limited} onChange={(e) => setLimited(e.target.checked)} />
-          <span>จำกัดจำนวนที่ขายต่อวัน</span>
-        </label>
-        {limited && (
-          <label className="field">
-            <span>ขายได้กี่ที่ต่อวัน{item ? ` (วันนี้ขายไป ${item.sold_today})` : ''}</span>
-            <input className="short" inputMode="numeric" value={limit} onChange={(e) => setLimit(e.target.value)} />
-          </label>
-        )}
-
-        {error && (
-          <p className="urgent" role="alert">
-            {error}
-          </p>
-        )}
-        <div className="sheet-foot">
-          {item && (
-            <button type="button" className="text" disabled={busy} onClick={() => setDeleting(true)}>
-              ลบเมนู
-            </button>
-          )}
-          <button className="main big" disabled={busy}>
-            {busy ? 'กำลังบันทึก…' : item ? 'บันทึก' : 'เพิ่มเมนู'}
-          </button>
-        </div>
-      </form>
-    </Sheet>
+        </form>
+      </Sheet>
+      {/* On top of the form, so it stays scrolled where it was. */}
+      {removing !== null && (
+        <Confirm
+          question={{
+            title: `ลบตัวเลือก “${removing}”?`,
+            detail: item ? 'ลูกค้าจะเลือกตัวเลือกนี้ไม่ได้หลังกดบันทึก' : 'ตัวเลือกนี้จะไม่อยู่ในเมนูใหม่',
+            yes: 'ลบตัวเลือก',
+            no: 'เก็บไว้',
+            danger: true,
+            run: () => setOptions(options.filter((x) => x !== removing)),
+          }}
+          onClose={() => setRemoving(null)}
+        />
+      )}
+    </>
   )
 }

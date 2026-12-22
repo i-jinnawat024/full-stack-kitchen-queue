@@ -4,10 +4,10 @@
 // method: 50 customers racing for the last 10 plates simply take turns.
 // tx() adds "all or nothing" when a rule refuses half way through.
 import {
-  ACTIVE, canTransition, checkCart, checkOptions, customerMayCancel, dateOf, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
-  normalizeMenu, notFound, notificationFor, outOfHours, paused, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
-  tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
-  type Actor, type CartLine, type MenuInput, type PaymentMethod, type Settings, type Status,
+  ACTIVE, addDays, canTransition, checkCart, checkOptions, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
+  normalizeMenu, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, priceChanged, READY_DELAY_MS, releasesStock, soldOut,
+  tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
+  type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
 
 // Append only: each entry runs once per database, in order. Never edit one that has been deployed.
@@ -99,12 +99,23 @@ const MIGRATIONS = [
   CREATE TABLE menu_photos (id TEXT PRIMARY KEY, data BLOB NOT NULL);
   ALTER TABLE menu_items ADD COLUMN photo TEXT REFERENCES menu_photos (id);
   `,
+  `
+  -- The customer's LINE name when they ordered. '' for older orders.
+  ALTER TABLE orders ADD COLUMN customer_name TEXT NOT NULL DEFAULT '';
+  `,
+  `
+  -- When the customer said "I have paid": from then on the order waits for the shop, not for a deadline.
+  ALTER TABLE orders ADD COLUMN claimed_at INTEGER;
+  -- When the shop last looked for that money and did not find it.
+  ALTER TABLE orders ADD COLUMN denied_at INTEGER;
+  `,
 ]
 
 export interface OrderRow {
   id: string
   order_no: string
   line_user_id: string
+  customer_name: string
   status: Status
   total_satang: number
   note: string
@@ -112,6 +123,8 @@ export interface OrderRow {
   payment_method: PaymentMethod
   pay_by: number | null
   paid_at: number | null
+  claimed_at: number | null
+  denied_at: number | null
   seen_at: number | null
   created_at: number
   updated_at: number
@@ -125,6 +138,8 @@ export interface OrderItem {
   options: string[]
 }
 export type Order = OrderRow & { items: OrderItem[] }
+export const HISTORY_PAGE = 20
+const REVIVE_MS = 24 * 3_600_000 // how long the shop can bring back an expired order
 export type MyOrder = Order & { ahead: number } // orders in front of it
 
 export interface MenuItem {
@@ -143,12 +158,28 @@ export interface MenuItem {
 
 export interface CreateInput {
   userId: string
+  userName?: string
   key: string // the same key again returns the first order (double tap, retry after a timeout)
   lines: CartLine[]
   note: string
   payment: PaymentMethod
   payWithinMs: number
   expectedTotal?: number // satang the customer saw; refused if it differs
+}
+
+export interface Tally {
+  orders: number
+  satang: number
+}
+export interface Sales extends Range, Tally {
+  period: Period
+  today: string // the shop's day right now
+  cash_satang: number
+  promptpay_satang: number
+  waiting: Tally // cash orders not handed over yet: not counted above
+  previous: Range & Tally // all of the period before
+  slots: (Tally & { slot: string })[] // hours ("9") of a day, otherwise days; no gaps
+  dishes: { menu_item_id: number; name: string; qty: number; satang: number }[] // best seller first
 }
 
 export interface Notification {
@@ -158,10 +189,13 @@ export interface Notification {
   attempts: number
 }
 
-const ORDER_COLUMNS = `id, order_no, line_user_id, status, total_satang, note, idempotency_key, payment_method,
-  pay_by, paid_at, seen_at, created_at, updated_at,
+const ORDER_COLUMNS = `id, order_no, line_user_id, customer_name, status, total_satang, note, idempotency_key, payment_method,
+  pay_by, paid_at, claimed_at, denied_at, seen_at, created_at, updated_at,
   (SELECT n.status FROM notifications n WHERE n.order_id = orders.id AND n.about = 'READY'
    ORDER BY n.created_at DESC LIMIT 1) AS ready_notice`
+// Money the shop has: cash changes hands with the food, a transfer when the shop has seen it.
+// A cancelled order is not income, even if it was paid: the shop gives that back.
+const EARNED = `(status = 'PICKED_UP' OR (paid_at IS NOT NULL AND status IN ('PREPARING', 'READY')))`
 const marks = (list: unknown[]) => list.map(() => '?').join(',')
 
 export class Store {
@@ -254,10 +288,10 @@ export class Store {
     const id = crypto.randomUUID()
     const status: Status = promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED'
     this.run(
-      `INSERT INTO orders (id, order_no, sale_date, line_user_id, status, total_satang, note, idempotency_key,
+      `INSERT INTO orders (id, order_no, sale_date, line_user_id, customer_name, status, total_satang, note, idempotency_key,
                            payment_method, pay_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id, String(last_no).padStart(3, '0'), date, input.userId, status, total, input.note, input.key,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, String(last_no).padStart(3, '0'), date, input.userId, customerName(input.userName ?? ''), status, total, input.note, input.key,
       input.payment, promptPay ? now + input.payWithinMs : null, now, now)
     items.forEach((it, i) =>
       this.run(
@@ -281,23 +315,28 @@ export class Store {
       if (actor.kind === 'customer') {
         if (actor.userId !== o.line_user_id) throw notFound() // do not reveal that someone else's order exists
         if (to !== 'CANCELLED' || !customerMayCancel(o.status)) throw invalidTransition()
+        if (o.claimed_at !== null) throw claimed() // the shop may be holding their money
       }
       if (!canTransition(o.status, to)) throw invalidTransition()
 
       const now = this.now()
-      const paid = o.status === 'PENDING_PAYMENT' && to === 'PREPARING' // the shop saw the money
+      const revived = o.status === 'EXPIRED'
+      if (revived && o.created_at < now - REVIVE_MS) throw invalidTransition()
+      const paid = (o.status === 'PENDING_PAYMENT' || revived) && to === 'PREPARING' // the shop saw the money
       const seen = actor.kind === 'shop' // a shop that acts on an order has clearly seen it
       this.run(
         `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
            paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
         to, now, paid ? now : null, seen ? now : null, id)
       this.logEvent(id, o.status, to, actor.kind)
-      if (releasesStock(to)) {
+      // An order that comes back takes its dishes again, even past the limit: they are paid for.
+      if (releasesStock(to) || revived) {
         this.run(
-          `UPDATE menu_daily_sales SET sold = MAX(sold - x.qty, 0)
+          `UPDATE menu_daily_sales SET sold = MAX(sold + ? * x.qty, 0)
            FROM (SELECT menu_item_id AS item, SUM(qty) AS qty FROM order_items WHERE order_id = ? GROUP BY 1) AS x
-           WHERE menu_item_id = x.item AND sale_date = (SELECT sale_date FROM orders WHERE id = ?)`, id, id)
+           WHERE menu_item_id = x.item AND sale_date = (SELECT sale_date FROM orders WHERE id = ?)`, revived ? 1 : -1, id, id)
       }
+      if (revived) this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'EXPIRED' AND status = 'PENDING'`, id)
       if (o.status === 'READY') { // taken back, or already at the counter
         this.run(`DELETE FROM notifications WHERE order_id = ? AND about = 'READY' AND status = 'PENDING'`, id)
       }
@@ -305,6 +344,36 @@ export class Store {
       if (msg) this.notify(o.line_user_id, msg, { id, about: to }, to === 'READY' ? READY_DELAY_MS : 0)
     })
     return this.getOrder(id)
+  }
+
+  /**
+   * The customer says the transfer is made. The order no longer expires, and it
+   * counts as unseen again: the kitchen rings, and the owner is told if nobody looks.
+   */
+  claimPaid(id: string, userId: string): Order {
+    const o = this.getOrder(id)
+    if (o.line_user_id !== userId) throw notFound()
+    if (o.claimed_at !== null || o.paid_at !== null) return o // tapped twice, or the shop was faster
+    if (o.status !== 'PENDING_PAYMENT') throw tooLateToClaim()
+    this.run('UPDATE orders SET claimed_at = ?, updated_at = ?, pay_by = NULL, seen_at = NULL, shop_alerted_at = NULL WHERE id = ?',
+      this.now(), this.now(), id)
+    return this.getOrder(id)
+  }
+  /** The shop finds no such money. The customer hears so and gets the full time again, to pay or to send the slip. */
+  denyPaid(id: string, payWithinMs: number): Order {
+    this.tx(() => {
+      const o = this.getOrder(id)
+      if (o.status !== 'PENDING_PAYMENT' || o.claimed_at === null) throw invalidTransition()
+      const now = this.now()
+      this.run('UPDATE orders SET claimed_at = NULL, denied_at = ?, updated_at = ?, seen_at = ?, pay_by = ? WHERE id = ?',
+        now, now, now, now + payWithinMs, id)
+      this.notify(o.line_user_id, moneyNotFound(o.order_no, Math.round(payWithinMs / 60_000)), { id, about: 'DENIED' })
+    })
+    return this.getOrder(id)
+  }
+  /** Orders that ran out of time but can still be brought back, latest first. */
+  expiredOrders(): Order[] {
+    return this.orders(`WHERE status = 'EXPIRED' AND created_at >= ? ORDER BY created_at DESC LIMIT 50`, this.now() - REVIVE_MS)
   }
 
   /** The shop acknowledged an order. Repeating it keeps the first time. */
@@ -321,6 +390,15 @@ export class Store {
   ordersOf(userId: string): MyOrder[] {
     return this.orders('WHERE line_user_id = ? ORDER BY created_at DESC, order_no DESC LIMIT 10', userId)
       .map((o) => ({ ...o, ahead: ['CONFIRMED', 'PREPARING'].includes(o.status) ? this.queue(o.created_at) : 0 }))
+  }
+  /** The customer's orders that are over, newest first, a page at a time: those older than the order `before`. */
+  historyOf(userId: string, before?: string): { orders: Order[]; more: boolean } {
+    const orders = this.orders(
+      `WHERE line_user_id = ? AND status IN ('PICKED_UP', 'CANCELLED', 'EXPIRED')
+       ${before ? 'AND (created_at, order_no) < (SELECT created_at, order_no FROM orders WHERE id = ? AND line_user_id = ?)' : ''}
+       ORDER BY created_at DESC, order_no DESC LIMIT ?`,
+      userId, ...(before ? [before, userId] : []), HISTORY_PAGE + 1)
+    return { orders: orders.slice(0, HISTORY_PAGE), more: orders.length > HISTORY_PAGE }
   }
   /** Orders the kitchen still has to finish, or only those placed before a moment. */
   private queue(before = Number.MAX_SAFE_INTEGER): number {
@@ -339,6 +417,50 @@ export class Store {
         `SELECT menu_item_id, name, price_satang, qty, options FROM order_items WHERE order_id = ? ORDER BY line_no`, o.id,
       ).map((it) => ({ ...it, options: JSON.parse(it.options) as string[] })),
     }))
+  }
+
+  // ---- sales ----
+
+  /** What the shop earned in the day, week or month around a date (default: today). */
+  sales(period: Period, date?: string): Sales {
+    const today = dateOf(this.now())
+    const { from, to } = periodOf(period, date ?? today)
+    const tally = (r: Range, where: string) => this.rows<Tally>(
+      `SELECT COUNT(*) AS orders, COALESCE(SUM(total_satang), 0) AS satang FROM orders
+       WHERE sale_date BETWEEN ? AND ? AND ${where}`, r.from, r.to)[0]
+
+    const total = tally({ from, to }, EARNED)
+    const before = periodOf(period, addDays(from, -1))
+    const cash = tally({ from, to }, `${EARNED} AND payment_method = 'cash'`).satang
+    return {
+      period, from, to, today, ...total,
+      cash_satang: cash,
+      promptpay_satang: total.satang - cash,
+      waiting: tally({ from, to }, `payment_method = 'cash' AND status IN ('CONFIRMED', 'PREPARING', 'READY')`),
+      previous: { ...before, ...tally(before, EARNED) },
+      slots: this.salesSlots(period, { from, to }),
+      dishes: this.rows(
+        `SELECT i.menu_item_id, m.name, SUM(i.qty) AS qty, SUM(i.qty * i.price_satang) AS satang
+         FROM orders JOIN order_items i ON i.order_id = orders.id JOIN menu_items m ON m.id = i.menu_item_id
+         WHERE sale_date BETWEEN ? AND ? AND ${EARNED}
+         GROUP BY i.menu_item_id ORDER BY qty DESC, satang DESC, m.name`, from, to),
+    }
+  }
+
+  private salesSlots(period: Period, { from, to }: Range): Sales['slots'] {
+    const found = new Map(this.rows<Tally & { slot: string }>(
+      `SELECT CAST(${period === 'day' ? hourSql('created_at') : 'sale_date'} AS TEXT) AS slot,
+              COUNT(*) AS orders, SUM(total_satang) AS satang
+       FROM orders WHERE sale_date BETWEEN ? AND ? AND ${EARNED} GROUP BY 1`, from, to).map((s) => [s.slot, s]))
+    const all: string[] = []
+    if (period === 'day') {
+      for (let h = 5; h < 29; h++) all.push(String(h % 24)) // in the order of a shop day, which turns over at 5
+      while (all.length && !found.has(all[0])) all.shift()
+      while (all.length && !found.has(all[all.length - 1])) all.pop()
+    } else {
+      for (let d = from; d <= to; d = addDays(d, 1)) all.push(d)
+    }
+    return all.map((slot) => found.get(slot) ?? { slot, orders: 0, satang: 0 })
   }
 
   // ---- settings ----
@@ -465,9 +587,9 @@ export class Store {
   alertUnseen(afterMs: number, owners: string[]): number {
     if (owners.length === 0) return 0
     return this.tx(() => {
-      const missed = this.rows<{ id: string; order_no: string; created_at: number }>(
-        `SELECT id, order_no, created_at FROM orders
-         WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED') AND created_at <= ?
+      const missed = this.rows<{ id: string; order_no: string; created_at: number; claimed_at: number | null }>(
+        `SELECT id, order_no, created_at, claimed_at FROM orders
+         WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED') AND COALESCE(claimed_at, created_at) <= ?
          ORDER BY created_at`, this.now() - afterMs)
       if (missed.length === 0) return 0
       for (const o of missed) this.run('UPDATE orders SET shop_alerted_at = ? WHERE id = ?', this.now(), o.id)
@@ -477,7 +599,7 @@ export class Store {
     })
   }
 
-  private notify(userId: string, message: string, order?: { id: string; about: Status }, delayMs = 0) {
+  private notify(userId: string, message: string, order?: { id: string; about: Status | 'DENIED' }, delayMs = 0) {
     this.run(
       `INSERT INTO notifications (id, order_id, about, line_user_id, message, next_attempt_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -506,7 +628,7 @@ export class Store {
   nextDue(alertAfterMs: number, alerts: boolean): number | null {
     const min = (sql: string) => this.rows<{ t: number | null }>(sql)[0].t
     const unseen = alerts
-      ? min(`SELECT MIN(created_at) AS t FROM orders
+      ? min(`SELECT MIN(COALESCE(claimed_at, created_at)) AS t FROM orders
              WHERE seen_at IS NULL AND shop_alerted_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED')`)
       : null
     const due = [
