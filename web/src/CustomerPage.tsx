@@ -113,7 +113,7 @@ function Ordering({ session }: { session: Session }) {
   // Poll while an order is open. Not more often: every poll counts against the
   // free plan's daily requests, and LINE tells them when it is ready anyway.
   const waiting = orders.some((o) => OPEN.includes(o.status))
-  const missing = unsure && cart.length > 0
+  const emptied = cart.length === 0
   useEffect(() => {
     if (!ready) return
     const refresh = () => {
@@ -124,12 +124,15 @@ function Ordering({ session }: { session: Session }) {
       if (document.visibilityState === 'visible') loadShop().catch(() => {})
     }
     document.addEventListener('visibilitychange', back)
-    const t = waiting || missing ? setInterval(refresh, 15_000) : undefined
+    // An order that got no answer may still arrive after its cart was emptied,
+    // but nobody sends that one again: stop asking after 5 minutes.
+    let left = emptied && !waiting ? 20 : Infinity
+    const t = waiting || unsure ? setInterval(() => (left-- > 0 ? refresh() : clearInterval(t)), 15_000) : undefined
     return () => {
       document.removeEventListener('visibilitychange', back)
       clearInterval(t)
     }
-  }, [ready, waiting, missing, loadOrders, loadShop])
+  }, [ready, waiting, unsure, emptied, loadOrders, loadShop])
 
   useEffect(() => {
     if (waiting) isFriend().then(setFriend)
@@ -171,7 +174,11 @@ function Ordering({ session }: { session: Session }) {
     setCart([])
     setNote('')
     go('home')
-    if (wanted.items.length === 0) return
+    if (wanted.items.length === 0) {
+      // Whoever emptied the cart after a try without an answer may think that nothing was ordered.
+      if (unsure && onScreen(o)) setError(`ออเดอร์ที่กดสั่งก่อนล้างตะกร้าถึงร้านแล้ว เป็นคิว ${o.order_no} ถ้าไม่ต้องการ กดยกเลิกในบิลหรือติดต่อร้าน`)
+      return
+    }
     const edited = contents(o) !== contents(wanted)
     if (!onScreen(o)) {
       setError(`ตะกร้านี้สั่งไปแล้ว เป็นคิว ${o.order_no} ซึ่งจบไปแล้ว ${edited ? 'ส่วนที่แก้ทีหลังยังไม่ได้สั่ง ' : ''}ถ้าจะสั่งอีก เลือกเมนูใหม่ได้เลย`)

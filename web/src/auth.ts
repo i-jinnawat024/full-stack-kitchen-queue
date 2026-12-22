@@ -31,36 +31,43 @@ export async function initCustomerAuth(): Promise<Session> {
     return new Promise(() => {}) // the page is navigating away
   }
   let leaving: Promise<never> | undefined
-  const tooOld = tokenCheck()
-  setAuthHeaders(async () => {
-    // ID tokens expire after an hour. Log in again a minute before that, rather
-    // than letting a request fail halfway through ordering. The cart is kept.
-    if (!leaving && tooOld()) leaving = loginAgain()
-    if (leaving) await leaving
-    return { Authorization: `Bearer ${liff.getIDToken()}` }
-  })
+  const renewed = justRenewed()
+  const opened = Date.now()
+  // ID tokens expire after an hour. Renew a minute before that, rather than
+  // letting a request fail halfway through ordering. The cart is kept.
+  const tooOld = () => {
+    // Right after a new login the token is fresh, whatever this phone's clock
+    // says: one that runs ahead would renew it again and again without end.
+    // From there count the time since. performance.now() may stop while the
+    // phone sleeps, and the clock may be set back meanwhile: the longer counts.
+    if (renewed) return Math.max(Date.now() - opened, performance.now()) > 50 * 60_000
+    const exp = liff.getDecodedIDToken()?.exp
+    return !!exp && exp * 1000 < Date.now() + 60_000
+  }
+  setAuthHeaders(
+    async () => {
+      if (!leaving && tooOld()) leaving = loginAgain()
+      if (leaving) await leaving
+      return { Authorization: `Bearer ${liff.getIDToken()}` }
+    },
+    // The server knows better, for example when this phone's clock is slow. But
+    // when it refuses a new login too, another one will not help.
+    async () => {
+      if (!leaving && !justRenewed()) leaving = loginAgain()
+      if (leaving) await leaving
+    },
+  )
   const me = liff.getDecodedIDToken()
   return { mode: 'liff', name: me?.name ?? '', user: me?.sub ?? '' }
 }
 
 const RENEWED = 'login-renewed' // when this window last left for a new login
 
-/**
- * Tells whether the token needs renewing. Right after a new login the token is
- * fresh, whatever this phone's clock says: with a clock that runs ahead, going
- * by the clock would renew it again and again without end.
- */
-function tokenCheck(): () => boolean {
-  let fresh = false
+function justRenewed(): boolean {
   try {
-    fresh = Math.abs(Date.now() - Number(sessionStorage.getItem(RENEWED))) < 5 * 60_000
+    return Math.abs(Date.now() - Number(sessionStorage.getItem(RENEWED))) < 5 * 60_000
   } catch {
-    // storage is switched off
-  }
-  if (fresh) return () => performance.now() > 50 * 60_000 // the age of this page
-  return () => {
-    const exp = liff.getDecodedIDToken()?.exp
-    return !!exp && exp * 1000 < Date.now() + 60_000
+    return false // storage is switched off, and LINE's own login does not work without it either
   }
 }
 
