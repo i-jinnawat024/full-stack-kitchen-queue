@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { clientKey, sessionLeft, signSession } from '../src/auth'
 import { loadConfig, type Env } from '../src/config'
 import {
   canTransition, checkCart, checkOptions, customerMayCancel, dateOf, MAX_LINES, MAX_NOTE, MAX_QTY, normalizeMenu,
   notificationFor, unseenAlert, withinHours, type Status,
 } from '../src/domain'
-import { backoffMs, chatReply, isRetryable, LineError, validSignature } from '../src/line'
+import { backoffMs, chatReply, isReachable, isRetryable, LineError, validSignature } from '../src/line'
 import { crc16, promptPayPayload } from '../src/promptpay'
 import { at, codeOf, line } from './helpers'
 
@@ -139,6 +139,22 @@ it('a deploy with a wrong setting is refused by name', () => {
     .toEqual(['SHOP_ALERT_MINUTES', 'SHOP_ALERT_LINE_USER_IDS', 'PROMPTPAY_ID'])
   expect(problems({ SHOP_PIN: 'short', OWNER_PIN: 'short', SESSION_SECRET: '', LIFF_ID: ' ' }))
     .toEqual(['LIFF_ID', 'SHOP_PIN', 'OWNER_PIN', 'SESSION_SECRET'])
+  expect(problems({ SHOP_PIN: '1234567' })).toEqual(['SHOP_PIN'])
+  // Shown on the screen of whoever deploys, and by a closed shop to anyone who asks.
+  const bad = { SHOP_PIN: 'pin-one', OWNER_PIN: 'pin-2', SESSION_SECRET: 'a-short-secret' }
+  const text = loadConfig({ ...good, ...bad }).problems.join()
+  for (const value of Object.values(bad)) expect(text).not.toContain(value)
+
+  // A login is worth nothing once its own PIN or the secret changes, and only then.
+  const keys = (over: Partial<Env>) => loadConfig({ ...good, ...over }).sessionKeys
+  const was = keys({})
+  expect(was.shop).not.toBe(was.owner)
+  const shop = keys({ SHOP_PIN: 'another-pin' })
+  expect([shop.shop === was.shop, shop.owner === was.owner]).toEqual([false, true])
+  const owner = keys({ OWNER_PIN: 'another-pin' })
+  expect([owner.shop === was.shop, owner.owner === was.owner]).toEqual([true, false])
+  const secret = keys({ SESSION_SECRET: 'y'.repeat(32) })
+  expect([secret.shop === was.shop, secret.owner === was.owner]).toEqual([false, false])
 })
 
 describe('who a wrong PIN is charged to', () => {
@@ -151,6 +167,19 @@ describe('who a wrong PIN is charged to', () => {
 })
 
 describe('LINE', () => {
+  it('only a 404 for the profile means a message cannot arrive', async () => {
+    const line = vi.spyOn(globalThis, 'fetch')
+    for (const [status, want] of [[200, true], [404, false], [401, true], [429, true], [500, true]] as const) {
+      line.mockResolvedValueOnce(new Response('{}', { status }))
+      expect(await isReachable('the-token', 'U1'), String(status)).toBe(want)
+    }
+    line.mockRejectedValueOnce(new Error('network'))
+    expect(await isReachable('the-token', 'U1')).toBe(true)
+    const [url, init] = line.mock.calls[0]
+    expect(url).toBe('https://api.line.me/v2/bot/profile/U1')
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer the-token' })
+    line.mockRestore()
+  })
   const sign = async (secret: string, body: string) => {
     const k = await crypto.subtle.importKey('raw', Buffer.from(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
     return Buffer.from(await crypto.subtle.sign('HMAC', k, Buffer.from(body))).toString('base64')

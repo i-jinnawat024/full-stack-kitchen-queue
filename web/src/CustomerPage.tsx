@@ -27,24 +27,29 @@ const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().
 const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
   JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
 
-// The key of a cart that may have become an order, kept when the page is closed.
+// The key of a cart that may have become an order. The stored copy survives
+// closing the page. This window's own copy comes first: another window that
+// sees the order clears the stored one, while this one may still send again.
 const KEY = 'cart-key'
-let memory = '' // for browsers with storage switched off
+let ownKey = ''
+const stored = (key?: string) => {
+  try {
+    if (key !== undefined) localStorage.setItem(KEY, key)
+    return localStorage.getItem(KEY) ?? ''
+  } catch {
+    return '' // storage is switched off in this browser: the window's own copy has to do
+  }
+}
 const cartKey = {
-  get: () => {
-    try {
-      return localStorage.getItem(KEY) ?? memory
-    } catch {
-      return memory
-    }
+  get: () => ownKey || stored(),
+  keep: (key: string) => {
+    ownKey = key
+    stored(key)
   },
-  set: (key: string) => {
-    memory = key
-    try {
-      localStorage.setItem(KEY, key)
-    } catch {
-      // kept in memory only
-    }
+  /** That cart became an order. Another window's key stays. */
+  done: () => {
+    if (stored() === cartKey.get()) stored('')
+    ownKey = ''
   },
 }
 
@@ -173,7 +178,7 @@ export default function CustomerPage() {
   const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
   /** The cart became this order, so it is done with. */
   function ordered(o: Order, wanted: ReturnType<typeof inCart>) {
-    cartKey.set('')
+    cartKey.done()
     setUnsure(false)
     setCart([])
     setNote('')
@@ -191,7 +196,7 @@ export default function CustomerPage() {
 
   async function submit() {
     const key = cartKey.get() || crypto.randomUUID()
-    cartKey.set(key)
+    cartKey.keep(key)
     const sent = inCart()
     setError('')
     setSubmitting(true)

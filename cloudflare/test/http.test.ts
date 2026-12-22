@@ -327,6 +327,22 @@ describe('the alarm', () => {
     expect(line).toHaveLength(2)
     await inShop((s) => expect(s.activeOrders().map((o) => [o.line_user_id, o.ready_notice]).sort()).toEqual([['dev:UA', 'SENT'], ['dev:UB', 'FAILED']]))
   })
+  it('sends at most 20 at a time, the rest right after', async () => {
+    await inShop((s) => {
+      const id = dish(s)
+      for (let i = 0; i < 25; i++) {
+        const { order: o } = s.createOrder({ userId: `U${i}`, key: 'k', lines: [{ menu_item_id: id, qty: 1, options: [] }], note: '', payment: 'cash', payWithinMs: 0 })
+        for (const to of ['PREPARING', 'READY'] as const) s.transition(o.id, to, { kind: 'shop' })
+      }
+    })
+    const line = sendTo(() => Response.json({}))
+    await api('/healthz')
+    await setClock(at(11, 1))
+    await runDurableObjectAlarm(shopStub())
+    expect(line).toHaveLength(20) // two requests each; the free plan allows 50 per run
+    await runDurableObjectAlarm(shopStub())
+    expect(line).toHaveLength(25)
+  })
   it('retries what may pass, with the same key, and gives up on the rest', async () => {
     const ready = (user: string) => inShop((s) => {
       const { order: o } = s.createOrder({ userId: user, key: `key-${user}`, lines: [{ menu_item_id: dish(s), qty: 1, options: [] }], note: '', payment: 'cash', payWithinMs: 0 })
