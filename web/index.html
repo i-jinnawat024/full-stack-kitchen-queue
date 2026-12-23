@@ -5,6 +5,67 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>สั่งอาหาร</title>
+    <script>
+      // For some seconds after a deploy, Cloudflare can answer this page's CSS or JS
+      // with index.html (status 200): unstyled or blank. Then load the page again,
+      // at most 3 times in 10 minutes. It has to be inline: a file of its own could
+      // be missing too. Tested in test/reload-guard.test.mjs.
+      ;(function () {
+        var KEY = 'asset-reloads'
+        var WAITS = [1000, 3000, 6000]
+        var done = false
+
+        function onError(e) {
+          var url = e.target && e.target.getAttribute && (e.target.getAttribute('src') || e.target.getAttribute('href'))
+          if (/^\/assets\/.+\.(js|css)$/.test(url || '')) recover()
+        }
+        addEventListener('error', onError, true)
+        addEventListener('load', function () {
+          // From here on the page is in use (the kitchen board stays open all day): never reload it.
+          removeEventListener('error', onError, true)
+          // A stylesheet that arrives as HTML is no error to the browser, only empty.
+          document.querySelectorAll('link[rel=stylesheet][href^="/assets/"]').forEach(function (link) {
+            if (!link.sheet || !link.sheet.cssRules.length) recover()
+          })
+        })
+
+        function recover() {
+          if (done) return
+          done = true
+          var wait = navigator.onLine === false ? 0 : nextWait()
+          show(wait)
+          if (wait) setTimeout(function () { location.reload() }, wait)
+        }
+        /** 0 = do not reload: tried enough, or there is nowhere to count the tries. */
+        function nextWait() {
+          try {
+            var now = Date.now()
+            var tries = JSON.parse(sessionStorage.getItem(KEY) || '[]').filter(function (t) { return Math.abs(now - t) < 600000 })
+            if (tries.length >= WAITS.length) return 0
+            sessionStorage.setItem(KEY, JSON.stringify(tries.concat(now)))
+            return WAITS[tries.length]
+          } catch (_) {
+            return 0
+          }
+        }
+        /** Covers the page while it waits, so nobody starts an order that the reload would interrupt. */
+        function show(waiting) {
+          var box = document.createElement('div')
+          box.setAttribute('role', 'status')
+          box.style.cssText = 'position:fixed;z-index:9999;top:0;left:0;right:0;padding:24px;background:#fff;color:#1b2529;font:18px sans-serif;text-align:center;' +
+            (waiting ? 'bottom:0;padding-top:40vh' : 'border-bottom:1px solid #59666c')
+          box.textContent = waiting ? 'กำลังโหลดหน้าเว็บ…' : 'โหลดหน้าเว็บไม่ครบ '
+          if (!waiting) {
+            var button = document.createElement('button')
+            button.textContent = 'โหลดใหม่'
+            button.style.cssText = 'font:inherit;padding:8px 20px;border:1px solid #1b2529;border-radius:8px'
+            button.onclick = function () { location.reload() }
+            box.appendChild(button)
+          }
+          ;(document.body || document.documentElement).appendChild(box)
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>
