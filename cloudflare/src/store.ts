@@ -9,6 +9,7 @@ import {
   tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
+import { LOOK_BACK, readyWindow, type Finished } from './ready-time'
 
 // Append only: each entry runs once per database, in order. Never edit one that has been deployed.
 const MIGRATIONS = [
@@ -113,6 +114,14 @@ const MIGRATIONS = [
   ALTER TABLE shop_settings ADD COLUMN backup_at INTEGER; -- when the owner last took a complete backup
   -- While a backup is being put back: the time that backup was made. The shop stays closed until it is done.
   ALTER TABLE shop_settings ADD COLUMN restoring INTEGER;
+  `,
+  `
+  -- The estimate made when an order joined the kitchen's queue, to compare with ready_at. Nobody is shown it yet.
+  ALTER TABLE orders ADD COLUMN queue_ahead INTEGER; -- orders in front of it at that moment
+  ALTER TABLE orders ADD COLUMN ready_from INTEGER;  -- NULL: too little was known to say
+  ALTER TABLE orders ADD COLUMN ready_by INTEGER;
+  ALTER TABLE orders ADD COLUMN ready_at INTEGER;    -- when the kitchen finished it
+  CREATE INDEX orders_ready ON orders (ready_at) WHERE ready_at IS NOT NULL;
   `,
 ]
 
@@ -304,10 +313,10 @@ export class Store {
     const status: Status = promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED'
     this.run(
       `INSERT INTO orders (id, order_no, sale_date, line_user_id, customer_name, status, total_satang, note, idempotency_key,
-                           payment_method, pay_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                           payment_method, pay_by, queue_ahead, ready_from, ready_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, String(last_no).padStart(3, '0'), date, input.userId, customerName(input.userName ?? ''), status, total, input.note, input.key,
-      input.payment, promptPay ? now + input.payWithinMs : null, now, now)
+      input.payment, promptPay ? now + input.payWithinMs : null, ...(promptPay ? [null, null, null] : this.estimate()), now, now)
     items.forEach((it, i) =>
       this.run(
         `INSERT INTO order_items (order_id, line_no, menu_item_id, name, price_satang, qty, options)
@@ -343,6 +352,10 @@ export class Store {
         `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
            paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
         to, now, paid ? now : null, seen ? now : null, id)
+      if (paid) this.run('UPDATE orders SET queue_ahead = ?, ready_from = ?, ready_by = ? WHERE id = ?', ...this.estimate(o.created_at), id)
+      if (to === 'READY' || o.status === 'READY' && to === 'PREPARING') { // done, or "done" taken back
+        this.run('UPDATE orders SET ready_at = ? WHERE id = ?', to === 'READY' ? now : null, id)
+      }
       this.logEvent(id, o.status, to, actor.kind)
       // An order that comes back takes its dishes again, even past the limit: they are paid for.
       if (releasesStock(to) || revived) {
@@ -419,6 +432,18 @@ export class Store {
   private queue(before = Number.MAX_SAFE_INTEGER): number {
     return this.rows<{ n: number }>(
       `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ?`, before)[0].n
+  }
+  /** For an order that joins the kitchen's queue now: orders in front of it, and the window it should be ready in. */
+  private estimate(before = Number.MAX_SAFE_INTEGER): [ahead: number, from: number | null, by: number | null] {
+    const now = this.now()
+    // Unlike queue(), without what was left open on an earlier day: the kitchen is not cooking that.
+    const [{ n }] = this.rows<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ? AND sale_date = ?`, before, dateOf(now))
+    const finished = this.rows<Finished>(
+      `SELECT COALESCE(paid_at, created_at) AS joined, ready_at AS ready, queue_ahead AS ahead FROM orders
+       WHERE ready_at IS NOT NULL AND queue_ahead IS NOT NULL ORDER BY ready_at DESC LIMIT ?`, LOOK_BACK)
+    const w = readyWindow(finished, now, n)
+    return [n, w?.from ?? null, w?.by ?? null]
   }
   /** What the kitchen board shows, first come first. */
   activeOrders(): Order[] {

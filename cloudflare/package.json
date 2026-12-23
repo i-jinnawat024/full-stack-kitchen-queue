@@ -10,6 +10,7 @@
     "test": "vitest run",
     "backup": "node scripts/backup.mjs backup",
     "restore": "node scripts/backup.mjs restore",
+    "ready-time": "node scripts/ready-time.ts",
     "deploy": "node scripts/deploy.mjs"
   },
   "devDependencies": {
