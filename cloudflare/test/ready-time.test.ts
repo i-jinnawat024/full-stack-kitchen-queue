@@ -163,6 +163,51 @@ describe('what the shop keeps', () => {
       set(night + 20 * MINUTE) // a new shop day
       expect(row(place(s, 'UC', id).id)).toMatchObject({ queue_ahead: 1 })
     }))
+  it('takes an order as forgotten after six hours in the kitchen, however long ago it was placed', () =>
+    inKitchen((s, set, row) => {
+      const id = dish(s)
+      s.updateSettings({ open_minute: 0, close_minute: 0 })
+      const late = place(s, 'UP', id, 'promptpay')
+      s.claimPaid(late.id, 'UP')
+      set(at(18)) // seven hours later the shop finds the money
+      s.transition(late.id, 'PREPARING', SHOP)
+      const ahead = (user: string, ms: number) => {
+        set(ms)
+        const o = place(s, user, id)
+        const n = row(o.id).queue_ahead
+        s.transition(o.id, 'CANCELLED', SHOP)
+        return n
+      }
+      expect(ahead('UA', at(18, 1))).toBe(1)
+      expect(ahead('UB', at(23, 59))).toBe(1)
+      expect(ahead('UC', at(24, 1))).toBe(0)
+    }))
+  it('learns from a transfer confirmed long after it was sent', () =>
+    inKitchen((s, set, row) => {
+      const id = dish(s)
+      const all = Array.from({ length: 10 }, (_, i) => place(s, `P${i}`, id, 'promptpay'))
+      for (const [i, o] of all.entries()) s.claimPaid(o.id, `P${i}`)
+      for (const [i, o] of all.entries()) {
+        set(at(17, 30 + i * 12))
+        s.transition(o.id, 'PREPARING', SHOP)
+        set(at(17, 40 + i * 12))
+        s.transition(o.id, 'READY', SHOP)
+      }
+      set(at(19, 45))
+      expect(row(place(s, 'UA', id).id)).toMatchObject({ ready_from: at(19, 50), ready_by: at(20) })
+    }))
+  it('keeps the first window when "done" is taken back', () =>
+    inKitchen((s, set, row) => {
+      const id = dish(s)
+      history(s, set, id)
+      const o = place(s, 'UA', id)
+      const { ready_from, ready_by } = row(o.id)
+      s.transition(o.id, 'PREPARING', SHOP)
+      s.transition(o.id, 'READY', SHOP)
+      set(at(14, 40))
+      s.transition(o.id, 'PREPARING', SHOP)
+      expect(row(o.id)).toMatchObject({ ready_from, ready_by, queue_ahead: 0 })
+    }))
   it('learns nothing from orders older than this feature', () =>
     inShop((s, shop, state) => {
       const id = dish(s)
@@ -257,9 +302,9 @@ describe('what the shop keeps', () => {
 })
 
 describe('the report', () => {
-  const NONE = { measured: 0, inTime: 0, early: 0, forgotten: 0, worstLate: 0, width: 0 }
+  const NONE = { measured: 0, inTime: 0, early: 0, forgotten: 0, cancelledLate: 0, worstLate: 0, width: 0 }
   const order = (ready_at: number | null, over: object = {}) => ({
-    order: { status: 'PICKED_UP', created_at: at(12), paid_at: null, queue_ahead: 0, ready_from: at(12, 5), ready_by: at(12, 15), ready_at, ...over },
+    order: { status: 'PICKED_UP', payment_method: 'cash', created_at: at(12), updated_at: at(12), paid_at: null, queue_ahead: 0, ready_from: at(12, 5), ready_by: at(12, 15), ready_at, ...over },
   })
   const file = (orders: object[], taken = at(20)) =>
     [{ kind: 'backup', at: taken }, { kind: 'orders', orders }, { kind: 'end' }].map((l) => JSON.stringify(l)).join('\n')
@@ -270,11 +315,11 @@ describe('the report', () => {
       order(at(12, 22), { queue_ahead: 1 }),
       order(at(12, 30), { queue_ahead: 2, ready_by: at(12, 25) }),
       order(at(12, 9), { ready_from: null, ready_by: null }), // no estimate
-      order(null, { status: 'CANCELLED' }),
+      order(null, { status: 'CANCELLED', updated_at: at(12, 15) }), // changed their mind in time
     ]))
-    expect(r.short).toEqual({ measured: 3, inTime: 2, early: 1, forgotten: 0, worstLate: 7, width: 10 })
-    expect(r.long).toEqual({ measured: 1, inTime: 0, early: 0, forgotten: 0, worstLate: 5, width: 20 })
-    expect(r.all).toEqual({ measured: 4, inTime: 2, early: 1, forgotten: 0, worstLate: 7, width: 13 })
+    expect(r.short).toEqual({ measured: 3, inTime: 2, early: 1, forgotten: 0, cancelledLate: 0, worstLate: 7, width: 10 })
+    expect(r.long).toEqual({ measured: 1, inTime: 0, early: 0, forgotten: 0, cancelledLate: 0, worstLate: 5, width: 20 })
+    expect(r.all).toEqual({ measured: 4, inTime: 2, early: 1, forgotten: 0, cancelledLate: 0, worstLate: 7, width: 13 })
   })
   it('counts an order nobody marked done as missed, once its time is over', () => {
     const open = order(null, { status: 'PREPARING' })
@@ -282,11 +327,26 @@ describe('the report', () => {
     expect(report(file([open], at(12, 16))).all).toMatchObject({ measured: 1, inTime: 0, forgotten: 1 })
     expect(report(file([order(at(12) + 20 * 60 * MINUTE)])).all).toMatchObject({ measured: 1, inTime: 0, forgotten: 1, worstLate: 0 })
   })
+  it('counts an order cancelled after its time as missed', () => {
+    const r = report(file([order(at(12, 9)), order(null, { status: 'CANCELLED', updated_at: at(12, 16) })]))
+    expect(r.all).toMatchObject({ measured: 2, inTime: 1, forgotten: 0, cancelledLate: 1, worstLate: 0 })
+  })
+  it('tells how many orders had no estimate, and why', () => {
+    const none = { ready_from: null, ready_by: null }
+    const r = report(file([
+      order(at(9), { ...none, queue_ahead: null, created_at: at(8) }), // before the feature
+      order(at(12, 9), none), // still learning
+      order(at(12, 9), { ...none, queue_ahead: null, created_at: at(13) }),
+      order(at(12, 9), { ...none, queue_ahead: null, created_at: at(13), payment_method: 'promptpay', paid_at: at(13) }),
+      order(null, { ...none, queue_ahead: null, created_at: at(13), payment_method: 'promptpay', status: 'EXPIRED' }), // never reached the kitchen
+    ]))
+    expect(r).toMatchObject({ learning: 1, failed: 2, all: NONE })
+  })
   it('never rounds up to the goal', () => {
     expect([percent(159, 200), percent(4, 5), percent(29, 100)]).toEqual(['79%', '80%', '29%'])
   })
   it('refuses a file that was cut off, and has nothing to say about an empty shop', () => {
     expect(() => report(file([]).split('\n').slice(0, 2).join('\n'))).toThrow('not a complete backup')
-    expect(report(file([]))).toEqual({ all: NONE, short: NONE, long: NONE })
+    expect(report(file([]))).toEqual({ all: NONE, short: NONE, long: NONE, learning: 0, failed: 0 })
   })
 })
