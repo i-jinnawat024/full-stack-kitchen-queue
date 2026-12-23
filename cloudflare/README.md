@@ -71,7 +71,7 @@ LINE webhook ──┘                              └─ Worker (src/index.ts)
 ## Deploy อัตโนมัติ
 
 push หรือ merge เข้า `main` แล้ว GitHub Actions ([ci.yml](../.github/workflows/ci.yml)) จะทดสอบ แล้ว deploy ให้เมื่อผ่าน
-จากนั้นเช็คว่าร้านตอบและหน้าเว็บเป็นตัวใหม่จริง ส่วน `dev` และ PR ทดสอบอย่างเดียว
+จากนั้นเช็คว่าร้านตอบ หน้าเว็บเป็นตัวใหม่จริง และไฟล์ CSS กับ JS มาถูกชนิด ส่วน `dev` และ PR ทดสอบอย่างเดียว
 
 ตั้งครั้งเดียวที่ GitHub → Settings → Secrets and variables → Actions
 
@@ -145,6 +145,7 @@ npm run restore -- https://order.<บัญชี>.workers.dev backups/<ไฟ�
 | อาการ | ทำอย่างไร |
 |---|---|
 | ขึ้น `{"status":"ok"}` แต่จอครัวหลุด | เน็ตหรือแท็บเล็ตของร้าน เปิด `/shop` บนมือถือแทน |
+| หน้าเว็บขาวหรือไม่มีสีไม่กี่วินาทีหลัง deploy | รอ หน้าโหลดใหม่เองไม่เกิน 3 ครั้ง ถ้ายังไม่หาย กด **โหลดใหม่** |
 | พังหลังเพิ่ง deploy | `npx wrangler rollback` |
 | ขึ้น `not_configured` | ค่าใน `secrets.env` ผิด ข้อความบอกว่าตัวไหน แก้แล้ว `npm run deploy` |
 | ขึ้นว่าเกินโควตา (error 1027) | รอถึง 07:00 น. หรือเปลี่ยนเป็นแพ็กเกจเสียเงินของ Cloudflare |

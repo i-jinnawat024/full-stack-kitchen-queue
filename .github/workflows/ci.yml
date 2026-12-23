@@ -55,6 +55,8 @@ jobs:
         working-directory: web
       - run: npm run lint
         working-directory: web
+      - run: npm test
+        working-directory: web
       - run: npm run build
         working-directory: web
 
@@ -134,19 +136,7 @@ jobs:
           test -n "$url" || { echo "::error::Deployed, but could not read the address"; exit 1; }
           echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: check the live shop
+        working-directory: cloudflare
         env:
           URL: ${{ steps.deploy.outputs.url }}
-        run: |
-          # The new page is up, and the Worker has its settings and its database.
-          page=$(grep -oE 'assets/index-[^"]+\.js' web/dist/index.html)
-          for _ in $(seq 30); do
-            health=$(curl -s -m 10 "$URL/healthz" || true)
-            live=$(curl -s -m 10 "$URL/" || true)
-            if [[ "$health" == *'"ok"'* && "$live" == *"$page"* ]]; then
-              echo "$URL is up with $page"
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "::error::$URL is not right after the deploy. /healthz says: ${health:0:500}"
-          exit 1
+        run: node scripts/check-live.ts "$URL"

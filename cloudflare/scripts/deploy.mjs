@@ -4,10 +4,10 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseEnv } from 'node:util'
 import { loadConfig } from '../src/config.ts'
+import { checkLive } from './check-live.ts'
 
 process.chdir(fileURLToPath(new URL('..', import.meta.url)))
 const die = (msg) => {
@@ -66,12 +66,8 @@ if (!out) die('Cloudflare did not accept it; nothing changed')
 const url = /https:\/\/[a-z0-9.-]+\.workers\.dev/.exec(out)?.[0]
 if (!url) die('deployed, but could not read the address above')
 
-let answer = ''
-for (let i = 0; i < 30 && !answer.includes('"ok"'); i++) { // a brand-new address takes a moment
-  await sleep(2000)
-  answer = await fetch(`${url}/healthz`).then((r) => r.text(), (e) => String(e))
-}
-if (!answer.includes('"ok"')) die(`${url} is not working yet: ${answer.slice(0, 500)}`)
+const problem = await checkLive(url, readFileSync('../web/dist/index.html', 'utf8')) // a brand-new address takes a moment
+if (problem) die(`${url} is not right yet: ${problem}`)
 console.log(`
 The shop is open.
 
