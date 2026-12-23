@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, parseEnv } from 'node:util'
+import { shopAt } from './shops.mjs'
 
 const here = fileURLToPath(new URL('..', import.meta.url))
 const die = (msg) => {
@@ -25,10 +26,11 @@ if (shop.protocol !== 'https:' && !local) die('the address must start with https
 
 function ownerPin() {
   if (local) return '123456'
+  const { file: secrets, label } = shopAt(shop.hostname)
   try {
-    return parseEnv(readFileSync(join(here, 'secrets.env'), 'utf8')).OWNER_PIN.trim()
+    return parseEnv(readFileSync(secrets, 'utf8')).OWNER_PIN.trim()
   } catch {
-    return die('no OWNER_PIN in cloudflare/secrets.env')
+    return die(`no OWNER_PIN in ${label}`)
   }
 }
 
@@ -54,10 +56,11 @@ function readBackup(path) {
 }
 
 async function backup() {
+  const { name } = shopAt(shop.hostname)
   const dir = join(here, 'backups')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const stamp = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '')
-  const path = join(dir, `${stamp}.jsonl`)
+  const path = join(dir, `${name && `${name}_`}${stamp}.jsonl`)
   const part = `${path}.part`
   try {
     const res = await call('GET', '/api/shop/backup')
