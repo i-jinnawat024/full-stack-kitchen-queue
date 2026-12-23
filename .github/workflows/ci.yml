@@ -75,6 +75,10 @@ jobs:
         working-directory: cloudflare
       - run: npm test
         working-directory: cloudflare
+      - name: a whole shop day on the real Worker (order, pay, cook, pick up, back up)
+        run: npm run e2e
+        working-directory: cloudflare
+        timeout-minutes: 5
 
   image:
     runs-on: ubuntu-latest

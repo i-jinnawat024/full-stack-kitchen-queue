@@ -1,3 +1,5 @@
+export const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
+
 export type Status =
   | 'PENDING_PAYMENT'
   | 'CONFIRMED'

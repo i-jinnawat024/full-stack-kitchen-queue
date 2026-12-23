@@ -1930,21 +1930,138 @@ input.short {
   background: var(--navy);
 }
 
-.login {
-  min-height: 90dvh;
+/* The PIN page: the shop with its steel door down, and the cat asleep in front.
+   The right PIN rolls the door up and the board is behind it. */
+.gate {
+  --cat: clamp(110px, 24dvh, 220px);
+  min-height: 100dvh;
   display: grid;
-  place-items: center;
-  padding: 20px;
+  grid-template-rows: auto 1fr auto;
+  overflow: clip;
+  background: var(--ink); /* the dark shop, seen under the door when it rattles */
 }
-.login form {
-  width: min(100%, 360px);
-  padding: 28px 24px;
-  background: var(--paper);
-  border: 1px solid var(--line);
-  border-radius: 12px;
+.gate-name {
+  z-index: 1; /* the door rolls up behind it */
+  padding: calc(18px + env(safe-area-inset-top)) 20px 16px;
+  border-bottom: 12px solid #59666c;
+  background: #ffce5c;
+  font-size: clamp(1.75rem, 5vw, 2.75rem);
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
-.login .main {
-  margin-top: 18px;
+.gate-door {
+  display: grid;
+  grid-template-rows: minmax(34px, 1fr) auto minmax(calc(var(--cat) - 24px), 1.4fr);
+  border-bottom: 10px solid #7d8b92;
+  background: repeating-linear-gradient(#d0d8dc, #bfc9ce 26px, #a9b5ba 32px, #8b989e 33px 34px);
+}
+.lock {
+  grid-row: 2;
+  display: grid;
+  gap: 10px 12px;
+  padding: 20px max(20px, calc((100% - 660px) / 2));
+  border-block: 2px solid #7d8b92;
+  background: var(--ground);
+}
+.lock label {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+.lock-pin {
+  position: relative;
+}
+.lock-pin input {
+  min-height: 60px;
+  padding-right: 88px;
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+.lock-pin input[aria-invalid='true'] {
+  border-color: var(--red);
+}
+.lock-pin button {
+  position: absolute;
+  inset: 4px 4px 4px auto;
+  padding: 0 16px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.lock .main {
+  min-height: 60px;
+}
+.lock p {
+  color: var(--ink-soft);
+}
+.lock p.urgent {
+  color: var(--red);
+}
+.gate-street {
+  position: relative;
+  z-index: 1;
+  height: calc(clamp(40px, 8dvh, 72px) + env(safe-area-inset-bottom));
+  background: #59666c;
+}
+.gate-street .cat-nap {
+  position: absolute;
+  right: clamp(16px, 14vw, 190px);
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  width: auto;
+  height: var(--cat);
+}
+.gate .snore path {
+  stroke: var(--ink);
+}
+@media (min-width: 700px) {
+  .lock {
+    grid-template-columns: 1fr auto;
+    padding-block: 26px;
+  }
+  .lock label,
+  .lock p {
+    grid-column: 1 / -1;
+  }
+  .lock .main {
+    width: auto;
+    padding-inline: 32px;
+  }
+}
+/* A phone on its side: only what is needed to get in. */
+@media (max-height: 480px) {
+  .gate-street {
+    display: none;
+  }
+  .gate-door {
+    grid-template-rows: 14px auto 1fr;
+  }
+}
+/* The copy that rolls away over the board (see rollUp). */
+.gate.opening {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  background: none;
+  pointer-events: none;
+}
+.opening .gate-door {
+  animation: roll-up 0.7s 0.2s cubic-bezier(0.5, 0, 0.3, 1) both;
+}
+.opening .gate-street {
+  animation: street-away 0.4s 0.25s ease-in both;
+}
+.opening .gate-name {
+  animation: roll-up 0.25s 0.8s ease-in both;
+}
+@keyframes roll-up {
+  to {
+    transform: translateY(-100%);
+  }
+}
+@keyframes street-away {
+  to {
+    transform: translateY(calc(100% + var(--cat)));
+  }
 }
 
 /* A tablet held upright: the same one row, closer together. */
