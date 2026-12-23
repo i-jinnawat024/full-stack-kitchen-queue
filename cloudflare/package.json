@@ -8,6 +8,7 @@
     "setup": "node scripts/setup.mjs",
     "check": "tsc --noEmit",
     "test": "vitest run",
+    "e2e": "node scripts/e2e.mjs",
     "backup": "node scripts/backup.mjs backup",
     "restore": "node scripts/backup.mjs restore",
     "ready-time": "node scripts/ready-time.ts",

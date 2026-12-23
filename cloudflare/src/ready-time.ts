@@ -1,5 +1,5 @@
 // Guesses when an order will be ready from how the kitchen did lately. No database or HTTP here.
-import { dateOf, MINUTE } from './domain'
+import { MINUTE } from './domain.ts' // with .ts: Node runs this file too, for scripts/ready-time.ts
 
 /** An order the kitchen finished. */
 export interface Finished {
@@ -12,6 +12,8 @@ export interface Window {
   by: number
 }
 
+/** Open longer than this: forgotten, not cooking. Such orders are neither counted in the queue nor learned from. */
+export const FORGOTTEN_MS = 6 * 60 * MINUTE
 export const LOOK_BACK = 20 // finished orders to learn from
 export const MIN_ORDERS = 10 // fewer than this is a guess, so nothing is said
 const MIN_GAPS = 3
@@ -28,8 +30,7 @@ const median = (list: number[]) => {
  * cooking one order + the orders in front x the kitchen's pace. Null when too little is known.
  */
 export function readyWindow(finished: Finished[], now: number, ahead: number): Window | null {
-  // One that was open overnight says when somebody tidied up, not how long cooking takes.
-  const list = finished.filter((f) => dateOf(f.joined) === dateOf(f.ready)).sort((a, b) => a.ready - b.ready)
+  const list = [...finished].sort((a, b) => a.ready - b.ready)
   if (list.length < MIN_ORDERS) return null
 
   // The pace: time between two orders leaving, when the second was already waiting. It fits a kitchen that cooks several at once.

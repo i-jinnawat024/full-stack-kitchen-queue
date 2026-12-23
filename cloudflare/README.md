@@ -161,7 +161,10 @@ cp .dev.vars.example .dev.vars
 npm run dev                                   # http://localhost:8787 และ /shop (PIN 1234, เจ้าของ 123456)
 npm run seed                                  # เมนูตัวอย่าง
 npm test
+npm run e2e                                   # เดินครบวงบนร้านจำลอง: สั่ง จ่าย ทำ รับ สำรอง กู้คืน
 ```
+
+GitHub รันทั้งสองชุดนี้ทุก PR และก่อน deploy ทุกครั้ง ถ้าไม่ผ่านจะไม่ deploy
 
 เปิดเป็นลูกค้าหลายคนได้ด้วย `/?devUser=alice` แก้หน้าเว็บแบบเห็นผลทันทีใช้ `VITE_LIFF_ID= npm run dev` ใน `web/`
 เทสรันบน workerd ตัวเดียวกับของจริง พร้อม SQLite จริง

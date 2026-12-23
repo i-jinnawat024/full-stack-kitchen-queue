@@ -9,7 +9,7 @@ import {
   tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
-import { LOOK_BACK, readyWindow, type Finished } from './ready-time'
+import { FORGOTTEN_MS, LOOK_BACK, readyWindow, type Finished } from './ready-time'
 
 // Append only: each entry runs once per database, in order. Never edit one that has been deployed.
 const MIGRATIONS = [
@@ -352,7 +352,7 @@ export class Store {
         `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
            paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
         to, now, paid ? now : null, seen ? now : null, id)
-      if (paid) this.run('UPDATE orders SET queue_ahead = ?, ready_from = ?, ready_by = ? WHERE id = ?', ...this.estimate(o.created_at), id)
+      if (paid) this.run('UPDATE orders SET queue_ahead = ?, ready_from = ?, ready_by = ? WHERE id = ?', ...this.estimate(id), id)
       if (to === 'READY' || o.status === 'READY' && to === 'PREPARING') { // done, or "done" taken back
         this.run('UPDATE orders SET ready_at = ? WHERE id = ?', to === 'READY' ? now : null, id)
       }
@@ -434,16 +434,23 @@ export class Store {
       `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ?`, before)[0].n
   }
   /** For an order that joins the kitchen's queue now: orders in front of it, and the window it should be ready in. */
-  private estimate(before = Number.MAX_SAFE_INTEGER): [ahead: number, from: number | null, by: number | null] {
-    const now = this.now()
-    // Unlike queue(), without what was left open on an earlier day: the kitchen is not cooking that.
-    const [{ n }] = this.rows<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ? AND sale_date = ?`, before, dateOf(now))
-    const finished = this.rows<Finished>(
-      `SELECT COALESCE(paid_at, created_at) AS joined, ready_at AS ready, queue_ahead AS ahead FROM orders
-       WHERE ready_at IS NOT NULL AND queue_ahead IS NOT NULL ORDER BY ready_at DESC LIMIT ?`, LOOK_BACK)
-    const w = readyWindow(finished, now, n)
-    return [n, w?.from ?? null, w?.by ?? null]
+  private estimate(id = ''): [ahead: number | null, from: number | null, by: number | null] {
+    try {
+      const now = this.now()
+      // All that joined before it. queue() goes by when they were placed, and so misses some when money is confirmed out of turn.
+      const [{ n }] = this.rows<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM orders
+         WHERE status IN ('CONFIRMED', 'PREPARING') AND COALESCE(paid_at, created_at) > ? AND id <> ?`, now - FORGOTTEN_MS, id)
+      const finished = this.rows<Finished>(
+        `SELECT COALESCE(paid_at, created_at) AS joined, ready_at AS ready, queue_ahead AS ahead FROM orders
+         WHERE ready_at IS NOT NULL AND queue_ahead IS NOT NULL AND ready_at - COALESCE(paid_at, created_at) < ?
+         ORDER BY ready_at DESC LIMIT ?`, FORGOTTEN_MS, LOOK_BACK)
+      const w = readyWindow(finished, now, n)
+      return [n, w?.from ?? null, w?.by ?? null]
+    } catch (e) {
+      console.error('no estimate:', e) // the order matters more
+      return [null, null, null]
+    }
   }
   /** What the kitchen board shows, first come first. */
   activeOrders(): Order[] {
