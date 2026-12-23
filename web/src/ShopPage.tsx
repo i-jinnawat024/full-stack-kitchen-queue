@@ -3,6 +3,7 @@ import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrd
 import { CatNap, LittleWok } from './art'
 import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
+import PinLogin from './PinLogin'
 import SalesPage from './SalesPage'
 import { Confirm, Lines, Switch, type Question } from './ui'
 
@@ -700,39 +701,5 @@ function Settings({
         </section>
       )}
     </div>
-  )
-}
-
-function PinLogin({ onDone }: { onDone: () => void }) {
-  const [pin, setPin] = useState('')
-  const [error, setError] = useState('')
-  async function submit(e: React.FormEvent) {
-    e.preventDefault()
-    setError('')
-    try {
-      await api.shopLogin(pin)
-      onDone()
-    } catch (err) {
-      setPin('')
-      setError(errorText(err))
-    }
-  }
-  return (
-    <main className="login">
-      <form onSubmit={submit}>
-        <h1>เข้าหน้าร้าน</h1>
-        <label className="field">
-          <span>PIN พนักงานหรือเจ้าของร้าน</span>
-          {/* The PIN has letters too, so not a number pad. */}
-          <input type="password" autoComplete="current-password" autoFocus required value={pin} onChange={(e) => setPin(e.target.value)} />
-        </label>
-        {error && (
-          <p className="urgent" role="alert">
-            {error}
-          </p>
-        )}
-        <button className="main big">เข้าสู่ระบบ</button>
-      </form>
-    </main>
   )
 }

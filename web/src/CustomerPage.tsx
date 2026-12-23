@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { api, ApiError, baht, errorText, hoursText, msUntilOpening, photoUrl, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { api, ApiError, baht, errorText, hoursText, msUntilOpening, photoUrl, SHOP_NAME, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
 import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
 import { EmptyPlate, OpenArt, OrderScene } from './art'
@@ -9,7 +9,6 @@ import { History } from './History'
 import { Icon } from './icons'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
-const SHOP_NAME = (import.meta.env.VITE_SHOP_NAME as string | undefined) || 'ร้านของเรา'
 const OPEN: Order['status'][] = ['PENDING_PAYMENT', 'CONFIRMED', 'PREPARING', 'READY']
 const MAX_QTY = 20
 
