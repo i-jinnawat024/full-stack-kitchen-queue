@@ -3,7 +3,7 @@
 //   npm run e2e
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,12 +19,15 @@ const port = await new Promise((done) => {
   })
 })
 const base = `http://localhost:${port}`
-writeFileSync(join(tmp, 'index.html'), '<!doctype html><title>e2e page</title>')
+// Instead of .dev.vars, which may hold the developer's own PINs or LINE keys.
+writeFileSync(join(tmp, 'vars'), 'DEV_AUTH=true\nPROMPTPAY_ID=0812345678\n')
+mkdirSync(join(tmp, 'web'))
+writeFileSync(join(tmp, 'web/index.html'), '<!doctype html><title>e2e page</title>')
 
 let log = ''
 const worker = spawn(process.execPath, [
-  join(here, 'node_modules/wrangler/bin/wrangler.js'), 'dev', '--port', String(port), '--persist-to', join(tmp, 'state'), '--assets', tmp,
-  '--var', 'DEV_AUTH:true', '--var', 'PROMPTPAY_ID:0812345678', '--show-interactive-dev-session=false',
+  join(here, 'node_modules/wrangler/bin/wrangler.js'), 'dev', '--port', String(port), '--persist-to', join(tmp, 'state'), '--assets', join(tmp, 'web'),
+  '--env-file', join(tmp, 'vars'), '--show-interactive-dev-session=false',
 ], { cwd: here, env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' } })
 for (const out of [worker.stdout, worker.stderr]) out.on('data', (d) => (log += d))
 const stopped = new Promise((done) => worker.once('exit', done))
@@ -63,10 +66,9 @@ const say = (text) => {
 
 async function day() {
   say('the shop starts')
-  for (let i = 0; ; i++) {
-    if (await visitor('GET', '/healthz').then((r) => r.status === 200, () => false)) break
-    assert.ok(i < 120 && worker.exitCode === null, 'the Worker did not start')
-    await new Promise((r) => setTimeout(r, 500))
+  while (!(await visitor('GET', '/healthz').then((r) => r.status === 200, () => false))) {
+    assert.equal(worker.exitCode, null, 'the Worker stopped')
+    await new Promise((r) => setTimeout(r, 300))
   }
   for (const page of ['/', '/shop']) assert.match((await visitor('GET', page)).text, /e2e page/)
 
@@ -144,13 +146,22 @@ async function day() {
   ok(await order('eve')) // and the shop is open again
 }
 
+const LIMIT_S = 90 // a good run takes a few seconds
+let timer
 try {
-  await day()
+  await Promise.race([
+    day(),
+    new Promise((_, stop) => {
+      timer = setTimeout(() => stop(new Error(`not done after ${LIMIT_S} seconds`)), LIMIT_S * 1000)
+      for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => stop(new Error(`stopped by ${signal}`)))
+    }),
+  ])
   console.log('\nThe whole day works.')
 } catch (e) {
   console.error(`\nFAILED at "${step}": ${e.stack}\n\nWorker log:\n${log.slice(-4000)}`)
   process.exitCode = 1
 } finally {
+  clearTimeout(timer)
   worker.kill()
   await Promise.race([stopped, new Promise((r) => setTimeout(r, 5000))])
   if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL')
