@@ -23,7 +23,7 @@ export interface Env {
 
 export interface Config {
   dev: boolean // accepts X-Dev-User instead of a LINE login; only ever on localhost (see index.ts)
-  shopPin: string
+  shopPin: string // both PINs count until the owner changes them on the shop's page (store.ts)
   ownerPin: string // for changing the menu; staff only get the shop PIN
   backupKey: string // lets a script download backups, and nothing else; empty = only the owner's login does
   sessionKeys: Record<SessionKind, string> // sign the logins; each holds its PIN, so a new PIN logs everyone out
@@ -31,7 +31,7 @@ export interface Config {
   accessToken: string // for sending LINE messages; empty = only log them (dev)
   loginChannelId: string
   liffUrl: string
-  promptPayId: string // empty turns PromptPay off
+  promptPayId: string // until the owner sets another one on the shop's page (store.ts); empty turns PromptPay off
   alertOwners: string[] // LINE user IDs told about orders nobody acknowledged
   alertAfterMs: number
   problems: string[] // what is missing or wrong; the shop does not open until this is empty

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { api, ApiError, baht, errorText, hoursText, msUntilOpening, photoUrl, SHOP_NAME, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
+import { api, ApiError, baht, clock, errorText, hoursText, msUntilOpening, photoUrl, pickupStillFits, pickupTimes, SHOP_NAME, type MenuItem, type Order, type PaymentMethod, type ShopStatus } from './api'
 import { addFriend, initCustomerAuth, isFriend, type Session } from './auth'
 import { dropCart, loadCart, newCartKey, saveCart, type CartEntry } from './cart'
 import { EmptyPlate, OpenArt, OrderScene } from './art'
@@ -17,13 +17,18 @@ const SLOW_ACK_MS = 5 * 60_000
 // A cancelled or expired order stays on screen this long, so it does not just vanish.
 const SHOW_ENDED_MS = 60 * 60_000
 
+// The pickup time in the cart: as soon as possible, "later" but not chosen yet, or the time itself (ISO).
+const SOON = ''
+const LATER = 'later'
+const isTime = (pickup: string) => pickup !== SOON && pickup !== LATER
+
 type Status = ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: number }
 
 const lineKey = (id: number, options: string[]) => `${id}|${[...options].sort().join(',')}`
 
 /** What was ordered, to compare a cart with the order the server has. */
-const contents = (o: Pick<Order, 'note' | 'payment_method'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
-  JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method])
+const contents = (o: Pick<Order, 'note' | 'payment_method' | 'pickup_at'> & { items: { menu_item_id: number; qty: number; options: string[] }[] }) =>
+  JSON.stringify([o.items.map((i) => `${lineKey(i.menu_item_id, i.options)}|${i.qty}`).sort(), o.note, o.payment_method, o.pickup_at])
 
 /** Runs a first load again and again until it works. Returns what to tell the customer meanwhile. */
 function useUntilItWorks(load: () => Promise<void>): string {
@@ -70,6 +75,7 @@ function Ordering({ session }: { session: Session }) {
   const [cart, setCart] = useState<CartEntry[]>(saved.lines)
   const [note, setNote] = useState(saved.note)
   const [method, setMethod] = useState<PaymentMethod>(saved.method) // what the customer tapped
+  const [pickup, setPickup] = useState(saved.pickup ?? SOON)
   const [view, setView] = useState<'home' | 'cart' | 'orders'>(() =>
     new URLSearchParams(location.search).get('view') === 'orders' ? 'orders' : 'home', // the link in the LINE chat
   )
@@ -86,7 +92,7 @@ function Ordering({ session }: { session: Session }) {
   // gets that order back instead of making a second one.
   const [unsure, setUnsure] = useState(saved.sent) // a try got no clear answer
   const sent = unsure || submitting
-  useEffect(() => saveCart(session.user, { key: cartKey, lines: cart, note, method, sent }), [session, cartKey, cart, note, method, sent])
+  useEffect(() => saveCart(session.user, { key: cartKey, lines: cart, note, method, pickup, sent }), [session, cartKey, cart, note, method, pickup, sent])
 
   const loadMenu = useCallback(async () => setMenu((await api.menu()).items), [])
   const loadShop = useCallback(async () => setShop(await api.status()), [])
@@ -143,6 +149,13 @@ function Ordering({ session }: { session: Session }) {
     if (waiting) isFriend().then(setFriend)
   }, [waiting])
 
+  // The first pickup times pass while someone reads the bill.
+  useEffect(() => {
+    if (view !== 'cart') return
+    const t = setInterval(() => setNow(Date.now()), 20_000)
+    return () => clearInterval(t)
+  }, [view])
+
   // A page left open must not go on saying "closed" after the shop has opened.
   useEffect(() => {
     if (!shop || shop.open) return
@@ -181,11 +194,14 @@ function Ordering({ session }: { session: Session }) {
   function go(v: typeof view) {
     setView(v)
     setError('')
-    if (v === 'cart') loadShop().catch(() => {}) // the shop may have closed meanwhile
+    if (v === 'cart') {
+      setNow(Date.now())
+      loadShop().catch(() => {}) // the shop may have closed meanwhile
+    }
     window.scrollTo({ top: 0 })
   }
 
-  const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment })
+  const inCart = () => ({ items: cart.map((l) => ({ menu_item_id: l.item.id, qty: l.qty, options: l.options })), note: note.trim(), payment_method: payment, pickup_at: isTime(pickup) ? pickup : undefined })
   const onScreen = (o: Order) =>
     OPEN.includes(o.status) ||
     (['CANCELLED', 'EXPIRED'].includes(o.status) && !hidden.includes(o.id) && now - Date.parse(o.updated_at) < SHOW_ENDED_MS)
@@ -196,6 +212,7 @@ function Ordering({ session }: { session: Session }) {
     setUnsure(false)
     setCart([])
     setNote('')
+    setPickup(SOON)
     go('home')
     if (wanted.items.length === 0) {
       // Whoever emptied the cart after a try without an answer may think that nothing was ordered.
@@ -236,6 +253,7 @@ function Ordering({ session }: { session: Session }) {
         sent.payment_method,
         total,
         cartKey,
+        sent.pickup_at,
       )
       shown.current = ++asked.current // a list asked for before this does not have the new order
       setOrders((list) => [created, ...list.filter((o) => o.id !== created.id)])
@@ -252,10 +270,14 @@ function Ordering({ session }: { session: Session }) {
         loadOrders().catch(() => {})
       } else {
         // These come after the server looked for an order with this key, so there is none.
-        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid', 'too_many_waiting'].includes(e.code)) setUnsure(false)
+        if (['sold_out', 'price_changed', 'closed', 'too_many_unpaid', 'too_many_waiting', 'pickup_unavailable'].includes(e.code)) setUnsure(false)
         setError(e.message)
         if (['sold_out', 'price_changed', 'invalid'].includes(e.code)) loadMenu().catch(() => {})
-        if (e.code === 'closed') loadShop().catch(() => {})
+        if (e.code === 'closed' || e.code === 'pickup_unavailable') loadShop().catch(() => {})
+        if (e.code === 'pickup_unavailable') {
+          setPickup(LATER)
+          setNow(Date.now())
+        }
       }
     } finally {
       setSubmitting(false)
@@ -316,6 +338,11 @@ function Ordering({ session }: { session: Session }) {
   const dialogs = asking && <Confirm question={asking} onClose={() => setAsking(null)} />
 
   if (view === 'cart') {
+    const times = pickupTimes(shop, now)
+    const missed = isTime(pickup) && !pickupStillFits(shop, pickup, now)
+    // After a try without an answer the same order goes out again, whatever the clock says.
+    const noTime = (pickup === LATER || missed) && !unsure
+    const action = payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'
     return (
       <main className="customer">
         <header className="sign">
@@ -352,6 +379,10 @@ function Ordering({ session }: { session: Session }) {
             />
           </label>
 
+          {(times.length > 0 || pickup !== SOON) && (
+            <PickupField times={times} queue={shop.queue} value={pickup} missed={missed && !unsure} disabled={submitting} onChange={setPickup} />
+          )}
+
           {methods.length > 1 ? (
             <fieldset className="field">
               <legend>จ่ายเงิน</legend>
@@ -385,8 +416,8 @@ function Ordering({ session }: { session: Session }) {
         <div className="dock">
           {errorNote}
           {!shop.open && !unsure && <p className="notice">{closedText}</p>}
-          <button className="main wide" disabled={submitting || cart.length === 0 || (!shop.open && !unsure)} onClick={submit}>
-            <span>{submitting ? 'กำลังส่ง…' : payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'}</span>
+          <button className="main wide" disabled={submitting || cart.length === 0 || noTime || (!shop.open && !unsure)} onClick={submit}>
+            <span>{submitting ? 'กำลังส่ง…' : noTime ? 'เลือกเวลารับก่อน' : isTime(pickup) ? `${action} รับ ${clock(pickup)} น.` : action}</span>
             <span>{baht(total)}</span>
           </button>
         </div>
@@ -530,6 +561,7 @@ function headline(o: Order): [string, string] {
     case 'CONFIRMED':
       return ['ส่งถึงร้านแล้ว', 'รอร้านกดรับสักครู่']
     case 'PREPARING':
+      if (o.pickup_at) return [`นัดรับ ${clock(o.pickup_at)} น.`, `${o.paid_at ? 'ร้านได้รับเงินแล้ว ' : ''}ร้านรับคิวแล้ว จะทำให้ทันเวลา เสร็จแล้วร้านส่งไลน์บอก`]
       return [o.ahead ? `อีก ${o.ahead} คิวถึงคุณ` : 'กำลังทำของคุณ', `${o.paid_at ? 'ร้านได้รับเงินแล้ว ' : ''}ปิดหน้านี้ได้ เสร็จแล้วร้านส่งไลน์บอก`]
     case 'READY':
       return ['เสร็จแล้ว มารับได้เลย', 'บอกเลขคิวนี้ที่ร้าน']
@@ -559,9 +591,10 @@ function Bill({ order: o, now, open, onClaim, onCancel, onHide }: { order: Order
         <div aria-live="polite">
           <h2>{title}</h2>
           <p>{slow ? (claimed ? 'ร้านยังไม่ตอบ ส่งสลิปในแชทร้านได้เลย คิวนี้ไม่หมดเวลา' : 'ร้านยังไม่กดรับ โทรหรือทักหาร้านเพื่อยืนยัน') : hint}</p>
+          {o.pickup_at && !ended && o.status !== 'PREPARING' && <p className="agreed">นัดรับ {clock(o.pickup_at)} น.</p>}
         </div>
       </div>
-      {!unpaid && !claimed && !ended && <Track status={o.status} />}
+      {!unpaid && !claimed && !ended && <Track status={o.status} later={!!o.pickup_at} />}
       {unpaid && <Pay order={o} onClaim={() => onClaim(o)} />}
       {ended ? (
         <button className="text" onClick={onHide}>
@@ -594,13 +627,13 @@ const STEPS: [Order['status'], string][] = [
   ['READY', 'มารับได้'],
 ]
 /** How far the order has come. */
-function Track({ status }: { status: Order['status'] }) {
+function Track({ status, later }: { status: Order['status']; later: boolean }) {
   const at = STEPS.findIndex(([s]) => s === status)
   return (
     <ol className="track">
       {STEPS.map(([s, label], i) => (
         <li key={s} className={i <= at ? 'done' : ''} aria-current={i === at ? 'step' : undefined}>
-          {label}
+          {later && s === 'PREPARING' ? 'ร้านรับแล้ว' : label}
         </li>
       ))}
     </ol>
@@ -627,6 +660,58 @@ function Pay({ order, onClaim }: { order: Order; onClaim: () => void }) {
         โอนแล้ว แจ้งร้าน
       </button>
     </div>
+  )
+}
+
+const hourOf = (t: number) => new Date(t).setMinutes(0, 0, 0)
+/** As soon as possible, which needs no more taps, or an hour and then a quarter of it. */
+function PickupField({ times, queue, value, missed, disabled, onChange }: { times: number[]; queue: number; value: string; missed: boolean; disabled: boolean; onChange: (pickup: string) => void }) {
+  const [tapped, setTapped] = useState<number | null>(null)
+  const hours = [...new Set(times.map(hourOf))]
+  const chosen = isTime(value) && !missed ? Date.parse(value) : null
+  const hour = [tapped, chosen && hourOf(chosen)].find((h) => h && hours.includes(h)) ?? hours[0]
+  const text = (t: number) => clock(new Date(t).toISOString())
+  return (
+    <fieldset className="field">
+      <legend>มารับเมื่อไหร่</legend>
+      <label className="choice">
+        <input type="radio" name="pickup" checked={value === SOON} disabled={disabled} onChange={() => onChange(SOON)} />
+        <span>
+          <strong>เร็วที่สุด</strong>
+          <span className="soft">{queue > 0 ? `มี ${queue} คิวก่อนหน้า ` : ''}เสร็จแล้วร้านส่งไลน์บอก</span>
+        </span>
+      </label>
+      {times.length > 0 && (
+        <label className="choice">
+          <input type="radio" name="pickup" checked={value !== SOON} disabled={disabled} onChange={() => onChange(LATER)} />
+          <span>
+            <strong>เลือกเวลา</strong>
+            <span className="soft">
+              วันนี้ {text(times[0])}–{text(times[times.length - 1])} น.
+            </span>
+          </span>
+        </label>
+      )}
+      {missed && <p className="urgent">{times.length > 0 ? `รับ ${clock(value)} น. ไม่ทันแล้ว เลือกเวลาใหม่` : 'วันนี้เลือกเวลารับไม่ได้แล้ว เลือกเร็วที่สุดแทน'}</p>}
+      {value !== SOON && times.length > 0 && (
+        <div className="times">
+          <div role="group" aria-label="ชั่วโมง">
+            {hours.map((h) => (
+              <button key={h} type="button" disabled={disabled} aria-pressed={h === hour} onClick={() => setTapped(h)}>
+                {new Date(h).getHours()} น.
+              </button>
+            ))}
+          </div>
+          <div role="group" aria-label="เวลารับ">
+            {times.filter((t) => hourOf(t) === hour).map((t) => (
+              <button key={t} type="button" disabled={disabled} aria-pressed={t === chosen} onClick={() => onChange(new Date(t).toISOString())}>
+                {text(t)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </fieldset>
   )
 }
 

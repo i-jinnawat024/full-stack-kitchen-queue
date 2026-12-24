@@ -12,6 +12,14 @@ import ShopPage from './ShopPage'
 // customer page opened from LINE.
 const isShop = location.pathname.startsWith('/shop')
 
+if (isShop) {
+  // For putting the kitchen board on a tablet's home screen, where it can notify. Not on the customer page.
+  for (const [rel, href] of [['manifest', '/shop.webmanifest'], ['apple-touch-icon', '/icon-180.png']]) {
+    document.head.append(Object.assign(document.createElement('link'), { rel, href }))
+  }
+  document.title = 'จอครัว'
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>{isShop ? <ShopPage /> : <CustomerPage />}</StrictMode>,
 )

@@ -67,6 +67,7 @@ describe('customers', () => {
     expect(await (await api('/api/status')).json()).toEqual({
       open: true, queue: 0, accepting_orders: true, open_minute: 600, close_minute: 1200,
       payment_methods: ['cash', 'promptpay'], pay_within_secs: 900,
+      pickup_on: true, pickup_lead: 20, pickup_until: iso(at(20)),
     })
 
     const o = (await (await order('UA', 'key-1-xx', id)).json()) as Record<string, unknown>
@@ -109,7 +110,7 @@ describe('customers', () => {
   it('get a clear error for bad input', async () => {
     const id = await inShop((s) => dish(s))
     expect(await errorCode(await order('UA', 'short', id))).toBe('idempotency_key')
-    const bad: object[] = [{ typo: 1 }, { items: 'x' }, { items: [{ menu_item_id: '1' }] }, { items: [{ menu_item_id: id, qty: 1.5 }] }, { pickup_at: iso(at(12)) }]
+    const bad: object[] = [{ typo: 1 }, { items: 'x' }, { items: [{ menu_item_id: '1' }] }, { items: [{ menu_item_id: id, qty: 1.5 }] }, { pickup_at: 'soon' }, { pickup_at: at(12) }]
     for (const [i, over] of bad.entries()) expect(await errorCode(await order('UA', `key-${i}-xx`, id, 1, over))).toBe('bad_json')
     expect(await errorCode(await order('UA', 'key-7-xx', id, 1, { payment_method: 'bitcoin' }))).toBe('invalid')
     expect(await errorCode(await order('UA', 'key-9-xx', id, 1, { note: 'x'.repeat(70_000) }))).toBe('bad_json')

@@ -30,6 +30,10 @@ export const tooManyUnpaid = () =>
   new DomainError(409, 'too_many_unpaid', 'คุณมีออเดอร์ที่รอชำระเงินอยู่แล้ว กรุณาชำระหรือยกเลิกก่อนสั่งใหม่')
 export const tooManyWaiting = () =>
   new DomainError(409, 'too_many_waiting', `คุณมี ${MAX_WAITING} คิวที่ร้านยังไม่กดรับ รอร้านกดรับก่อนแล้วค่อยสั่งเพิ่ม`)
+export const pickupUnavailable = (first: number) =>
+  new DomainError(409, 'pickup_unavailable', `เวลารับนี้เลือกไม่ได้แล้ว ตอนนี้เร็วสุดคือ ${clockOf(first)} น. เลือกเวลาใหม่ หรือเลือกเร็วที่สุด`)
+export const wrongPin = () => new DomainError(403, 'wrong_pin', 'PIN เจ้าของที่ใช้อยู่ตอนนี้ไม่ถูกต้อง')
+export const noPromptPay = () => invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
 export const claimed = () =>
   new DomainError(409, 'claimed', 'แจ้งร้านว่าโอนแล้ว จึงยกเลิกเองไม่ได้ ทักร้านในแชทเพื่อยกเลิกและขอเงินคืน')
 export const tooLateToClaim = () =>
@@ -89,13 +93,14 @@ function dishList(dishes: Dish[]): string {
  * so "we got your money" is only on the page: its status changes to cooking.
  */
 export function notificationFor(
-  o: { order_no: string; status: Status; total_satang: number; payment_method: PaymentMethod; claimed_at?: number | null; items: Dish[] },
+  o: { order_no: string; status: Status; total_satang: number; payment_method: PaymentMethod; claimed_at?: number | null; pickup_at?: number | null; items: Dish[] },
   to: Status, actor: ActorKind,
 ): string {
   const dishes = `\n\n${dishList(o.items)}`
   if (to === 'READY') {
     const pay = o.payment_method === 'cash' ? `\n\nจ่ายที่ร้าน ${o.total_satang / 100} บาท` : ''
-    return `อาหารเสร็จแล้วครับ 🍽️\nคิว #${o.order_no} มารับที่ร้านได้เลย${dishes}${pay}`
+    const agreed = o.pickup_at ? ` (นัดรับ ${clockOf(o.pickup_at)} น.)` : ''
+    return `อาหารเสร็จแล้วครับ 🍽️\nคิว #${o.order_no} มารับที่ร้านได้เลย${agreed}${dishes}${pay}`
   }
   if (to === 'EXPIRED') return `คิว #${o.order_no} หมดเวลาชำระเงินและถูกยกเลิกแล้วครับ ถ้าโอนไปแล้ว ส่งสลิปในแชทนี้ ร้านเปิดคิวต่อให้ได้${dishes}`
   // They were told it had expired, so the page alone is not enough here.
@@ -161,13 +166,38 @@ export interface Settings {
   accepting_orders: boolean // the shop's own switch
   open_minute: number // minutes after midnight; 600 = 10:00
   close_minute: number // earlier than open_minute: closes after midnight; the same: never closes
+  pickup_on: boolean // customers may choose when to collect
+  pickup_lead: number // minutes the kitchen needs: the earliest pickup, and when to start on a later one
 }
-export function withinHours(s: Settings, now: number): boolean {
-  const m = Math.floor(((now + OFFSET_MS) % DAY_MS) / MINUTE)
+const minuteOfDay = (now: number) => Math.floor(((now + OFFSET_MS) % DAY_MS) / MINUTE)
+export function withinHours(s: Pick<Settings, 'open_minute' | 'close_minute'>, now: number): boolean {
+  const m = minuteOfDay(now)
   if (s.open_minute === s.close_minute) return true
   return s.open_minute < s.close_minute
     ? m >= s.open_minute && m < s.close_minute
     : m >= s.open_minute || m < s.close_minute
+}
+
+// ---- pickup times ----
+// Most customers want their food as soon as possible and choose nothing. The
+// others choose a quarter of an hour, today, before the shop closes.
+
+export const PICKUP_STEP = 15 * MINUTE
+const PICKUP_GRACE = 5 * MINUTE // for reading the bill before pressing "order"
+const PICKUP_AHEAD = 12 * 60 * MINUTE // for a shop that never closes
+
+/** The latest pickup time there is right now, or null when none can be chosen. */
+export function pickupUntil(s: Settings, now: number): number | null {
+  if (!s.pickup_on || !withinHours(s, now)) return null
+  const left = s.open_minute === s.close_minute ? PICKUP_AHEAD : ((s.close_minute - minuteOfDay(now) + 1440) % 1440) * MINUTE
+  const last = Math.floor((now - (now % MINUTE) + left) / PICKUP_STEP) * PICKUP_STEP
+  return last >= now + s.pickup_lead * MINUTE ? last : null
+}
+export function checkPickup(s: Settings, at: number, now: number) {
+  const last = pickupUntil(s, now)
+  if (last === null) throw new DomainError(409, 'pickup_unavailable', 'ตอนนี้เลือกเวลารับไม่ได้ เลือกเร็วที่สุดแทน')
+  const soonest = now + s.pickup_lead * MINUTE
+  if (at % PICKUP_STEP !== 0 || at < soonest - PICKUP_GRACE || at > last) throw pickupUnavailable(Math.ceil(soonest / PICKUP_STEP) * PICKUP_STEP)
 }
 
 // ---- cart ----
@@ -177,7 +207,7 @@ export const MAX_QTY = 20
 export const MAX_NOTE = 200
 // Each order holds dishes, so one customer cannot use up the day's food before anyone in the shop looks.
 export const MAX_UNPAID = 2 // PromptPay orders waiting for the transfer
-export const MAX_WAITING = 3 // orders the shop has not accepted yet
+export const MAX_WAITING = 10 // orders the shop has not accepted yet
 
 export interface CartLine {
   menu_item_id: number
@@ -231,6 +261,33 @@ export function normalizeMenu(input: MenuInput): MenuInput {
 export const MAX_PHOTO_BYTES = 400 * 1024
 export function checkPhoto(data: Uint8Array) {
   if (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) throw invalid('รูปต้องเป็นไฟล์ JPEG')
+}
+
+// ---- PINs ----
+
+export function checkNewPin(pin: string) {
+  if (!/^\S{8,64}$/u.test(pin)) throw invalid('PIN ใหม่ต้องยาว 8-64 ตัว และไม่มีช่องว่าง')
+}
+
+// ---- notifications on the shop's devices ----
+
+type Ringing = { order_no: string; claimed_at: number | null; pickup_at: number | null; items: Dish[] }
+const short = (o: Ringing) => o.items.map((d) => `${d.name} x${d.qty}`).join(', ').slice(0, 200)
+const pickupText = (o: Ringing) => (o.pickup_at ? `รับ ${clockOf(o.pickup_at)} น. ` : '')
+const numbers = (list: Ringing[]) => list.slice(0, 12).map((o) => o.order_no).join(', ')
+
+/** Names no customer: it shows on a locked screen. */
+export function newOrderPush(list: Ringing[]): { title: string; body: string } {
+  if (list.length > 1) return { title: `มี ${list.length} คิวรอร้านกดรับ`, body: `คิว ${numbers(list)}` }
+  const [o] = list
+  return o.claimed_at
+    ? { title: `คิว ${o.order_no} แจ้งว่าโอนแล้ว`, body: 'เช็คยอดในแอปธนาคาร แล้วกดเงินเข้าแล้ว' }
+    : { title: `ออเดอร์ใหม่ คิว ${o.order_no}`, body: pickupText(o) + short(o) }
+}
+export function startPush(list: Ringing[]): { title: string; body: string } {
+  return list.length > 1
+    ? { title: `ถึงเวลาทำ ${list.length} คิว`, body: `คิว ${numbers(list)}` }
+    : { title: `ถึงเวลาทำคิว ${list[0].order_no}`, body: pickupText(list[0]) + short(list[0]) }
 }
 
 // ---- owner alert ----

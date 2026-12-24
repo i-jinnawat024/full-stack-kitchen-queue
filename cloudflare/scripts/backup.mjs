@@ -99,7 +99,15 @@ async function restore() {
 }
 
 try {
-  const login = await call('POST', '/api/shop/login', JSON.stringify({ pin: ownerPin() }))
+  const enter = (pin) => call('POST', '/api/shop/login', JSON.stringify({ pin }))
+  const login = await enter(ownerPin()).catch(async (e) => {
+    if (e.code !== 'wrong_pin') throw e
+    // The owner has changed it on the shop's page since the deploy.
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    const pin = await rl.question("The owner's PIN is no longer the one in secrets.env. PIN in use now: ")
+    rl.close()
+    return enter(pin.trim())
+  })
   cookie = login.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ')
   await (action === 'restore' ? restore() : backup())
 } catch (e) {

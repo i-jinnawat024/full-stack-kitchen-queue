@@ -82,10 +82,10 @@ describe('backup', () => {
     expect(await (await start(c, file)).json()).toEqual({ resumed: false })
     expect(await send(c, linesOf(file))).toBe('ok')
     const after = await everything()
-    const alerted = (o: object) => ({ ...o, shop_alerted_at: at(11) }) // the only thing that differs: no late alerts
+    const alerted = (o: object) => ({ ...o, shop_alerted_at: at(11), ring_at: null }) // the only things that differ: no late alerts
     expect(after).toEqual({ ...before, orders: before.orders.map(alerted) })
     await inShop((s) => {
-      expect(s.settings()).toEqual({ accepting_orders: true, open_minute: 600, close_minute: 1260 })
+      expect(s.settings()).toEqual({ accepting_orders: true, open_minute: 600, close_minute: 1260, pickup_on: true, pickup_lead: 20 })
       expect(place(s, 'UD', 'd-1', 1).order_no).toBe('004') // the numbers go on
     })
     expect(await messages()).toBe(0)

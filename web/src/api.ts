@@ -52,6 +52,7 @@ export interface Order {
   paid_at?: string
   claimed_at?: string // the customer says the transfer is made; the shop has to look
   denied_at?: string // the shop looked and found no money
+  pickup_at?: string // the time the customer chose; missing = as soon as possible
   seen_at?: string // when the shop acknowledged the order; missing = nobody has yet
   pay_qr?: string // PromptPay QR text, only on the customer's own waiting orders
   idempotency_key?: string // customer only: the key of the cart it came from
@@ -68,10 +69,14 @@ export interface ShopStatus {
   accepting_orders: boolean // the shop's own switch
   open_minute: number
   close_minute: number // the same as open_minute: never closes
+  pickup_on: boolean // customers may choose when to collect
+  pickup_lead: number // minutes the kitchen needs before a pickup
+  pickup_until?: string // the latest pickup time right now; missing = none can be chosen
 }
 
 /** What the shop's own screens get. */
-export type ShopSettings = ShopStatus & { is_owner: boolean; backup_at?: string } // backup_at: only for the owner
+export type ShopSettings = ShopStatus & { is_owner: boolean; backup_at?: string; promptpay_id?: string } // the last two: only for the owner
+export type AccessChange = { promptpay_id?: string; new_shop_pin?: string; new_owner_pin?: string }
 
 export type Period = 'day' | 'week' | 'month'
 export interface Tally {
@@ -174,11 +179,12 @@ export const api = {
     payment: PaymentMethod,
     expectedTotal: number, // what the confirm button said; refused if a price has changed since
     idempotencyKey: string,
+    pickupAt?: string,
   ) =>
     request<Order>(
       'POST',
       '/api/orders',
-      { items, note, payment_method: payment, expected_total_satang: expectedTotal },
+      { items, note, payment_method: payment, expected_total_satang: expectedTotal, pickup_at: pickupAt },
       { 'Idempotency-Key': idempotencyKey },
     ),
   /** Orders that are over, newest first. `before` is the last one already shown. */
@@ -197,13 +203,21 @@ export const api = {
   shopExpired: () => request<{ orders: Order[] }>('GET', '/api/shop/orders/expired'),
   shopMarkSeen: (id: string) => request<Order>('POST', `/api/shop/orders/${id}/seen`),
   shopSettings: () => request<ShopSettings>('GET', '/api/shop/settings'),
-  shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute'>>) =>
+  shopUpdateSettings: (patch: Partial<Pick<ShopStatus, 'accepting_orders' | 'open_minute' | 'close_minute' | 'pickup_on' | 'pickup_lead'>>) =>
     request<ShopSettings>('PATCH', '/api/shop/settings', patch),
   shopMenu: () => request<{ items: MenuItem[]; is_owner: boolean }>('GET', '/api/shop/menu'),
   shopSetAvailable: (id: number, isAvailable: boolean) =>
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
 
+  shopPushKey: () => request<{ public_key: string }>('GET', '/api/shop/push'),
+  shopPushAdd: (device: { endpoint: string; p256dh: string; auth: string }) => request<void>('PUT', '/api/shop/push', device),
+  shopPushRemove: (endpoint: string) => request<void>('DELETE', '/api/shop/push', { endpoint }),
+  shopPushTest: (endpoint: string) => request<void>('POST', '/api/shop/push/test', { endpoint }),
+
   // Only for who logged in with the owner's PIN.
+  /** Needs that PIN once more. A new PIN logs out every device but this one. */
+  ownerChangeAccess: (ownerPin: string, change: AccessChange) =>
+    request<ShopSettings>('PATCH', '/api/shop/access', { owner_pin: ownerPin, ...change }),
   ownerSales: (period: Period, date: string) =>
     request<Sales>('GET', `/api/shop/sales?period=${period}${date && `&date=${date}`}`),
   ownerCreateMenu: (input: MenuInput) => request<MenuItem>('POST', '/api/shop/menu', input),
@@ -238,6 +252,18 @@ export const minuteToClock = (m: number) =>
 
 export const hoursText = (s: ShopStatus) =>
   s.open_minute === s.close_minute ? 'ตลอดเวลา' : `${minuteToClock(s.open_minute)}–${minuteToClock(s.close_minute)} น.`
+
+const QUARTER = 15 * 60_000
+/** The pickup times a customer can choose from now on. The server has the last word. */
+export function pickupTimes(s: ShopStatus, now: number): number[] {
+  const times: number[] = []
+  const last = Date.parse(s.pickup_until ?? '')
+  for (let t = Math.ceil((now + s.pickup_lead * 60_000) / QUARTER) * QUARTER; t <= last; t += QUARTER) times.push(t)
+  return times
+}
+/** Whether a time chosen earlier still counts: the server leaves a few minutes for reading the bill. */
+export const pickupStillFits = (s: ShopStatus, at: string, now: number) =>
+  Date.parse(at) >= now + (s.pickup_lead - 4) * 60_000 && Date.parse(at) <= Date.parse(s.pickup_until ?? '')
 
 /** How long until the clock next shows the opening time. */
 export function msUntilOpening(s: ShopStatus): number {

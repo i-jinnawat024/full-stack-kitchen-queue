@@ -88,7 +88,7 @@ describe('ordering', () => {
       const id = dish(s)
       shop.clock = () => at(21)
       expect(codeOf(() => place(s, 'UA', 'a-1', [line(id, 1)]))).toBe('closed')
-      expect(s.updateSettings({ close_minute: 60 })).toEqual({ accepting_orders: true, open_minute: 600, close_minute: 60 })
+      expect(s.updateSettings({ close_minute: 60 })).toMatchObject({ accepting_orders: true, open_minute: 600, close_minute: 60 })
       place(s, 'UA', 'a-1', [line(id, 1)])
       for (const bad of [-1, 1440]) expect(codeOf(() => s.updateSettings({ open_minute: bad }))).toBe('invalid')
     }))
@@ -223,17 +223,18 @@ describe('unseen orders', () => {
     }))
 })
 
-it('a customer may have three orders waiting for the shop to accept', () =>
+it('a customer may have ten orders waiting for the shop to accept', () =>
   inShop((s) => {
     const id = dish(s, { daily_limit: 100 })
     const all = Array.from({ length: MAX_WAITING }, (_, i) => place(s, 'UA', `a-${i}`, [line(id, 1)]))
-    expect(all).toHaveLength(3)
+    expect(all).toHaveLength(10)
     expect(codeOf(() => place(s, 'UA', 'a-more', [line(id, 1)]))).toBe('too_many_waiting')
-    expect(sold(s, id)).toBe(3)
+    expect(sold(s, id)).toBe(10)
     expect(s.createOrder(newOrder('UA', 'a-0', [line(id, 1)])).created).toBe(false) // a retry still gets its order back
     place(s, 'UB', 'b-1', [line(id, 1)])
     s.transition(all[0].id, 'PREPARING', SHOP)
     place(s, 'UA', 'a-more', [line(id, 1)])
+    expect(s.ordersOf('UA')).toHaveLength(11) // every open one, though the page otherwise shows the latest ten
   }))
 
 describe('PromptPay', () => {
@@ -441,5 +442,5 @@ it('runs each migration once', () =>
     dish(s)
     s.migrate()
     expect(s.menuForShop()).toHaveLength(1)
-    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }])
+    expect(state.storage.sql.exec('SELECT version FROM schema_version').toArray()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }])
   }))
