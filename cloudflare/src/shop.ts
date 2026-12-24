@@ -18,7 +18,7 @@ export type ShopMethod =
   | 'backupStart' | 'backupPhoto' | 'backupOrders' | 'backupEnd' | 'backupAt' | 'restoreStart' | 'restoreLine'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
   | 'promptPayId' | 'pinRole' | 'sessionEpoch' | 'updateAccess'
-  | 'pushKeys' | 'keepPushKeys' | 'pushDevices' | 'addPushDevice' | 'removePushDevice'
+  | 'pushKeys' | 'keepPushKeys' | 'pushDevices' | 'addPushDevice' | 'renewPushDevice' | 'pushDeviceGone' | 'removePushDevice'
 // These change what the kitchen board shows.
 const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings', 'updateAccess', 'restoreStart', 'restoreLine']
 
@@ -102,7 +102,7 @@ export class Shop extends DurableObject<Env> {
   /** Not tried again when it fails: the order rings again soon anyway. */
   private async ring(device: Device, keys: PushKeys | null, message: PushMessage) {
     try {
-      if (keys && !(await send(device, keys, message))) this.store.removePushDevice(device.endpoint)
+      if (keys && !(await send(device, keys, message))) this.store.pushDeviceGone(device.endpoint)
     } catch (e) {
       console.warn('notifying a device failed', new URL(device.endpoint).hostname, String(e))
     }

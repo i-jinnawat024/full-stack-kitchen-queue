@@ -134,6 +134,8 @@ async function day() {
   const pickup_at = new Date(Math.ceil((Date.now() + 60 * 60_000) / quarter) * quarter).toISOString()
   const later = (at, key) => customer('fon')('POST', '/api/orders',
     { items: [{ menu_item_id: rice, qty: 1 }], pickup_at: at }, { 'Idempotency-Key': key })
+  refused(await later(pickup_at, 'later-off'), 409, 'pickup_unavailable') // until the shop switches it on
+  ok(await staff('PATCH', '/api/shop/settings', { pickup_on: true }))
   refused(await later(new Date(Math.floor(Date.now() / quarter) * quarter).toISOString(), 'later-too-soon'), 409, 'pickup_unavailable')
   const booked = ok(await later(pickup_at, 'later-fine'))
   assert.equal(booked.pickup_at, pickup_at)

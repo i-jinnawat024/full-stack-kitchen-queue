@@ -7,6 +7,7 @@ import { EmptyPlate, OpenArt, OrderScene } from './art'
 import { ClosedSign } from './ClosedSign'
 import { History } from './History'
 import { Icon } from './icons'
+import { isTime, LATER, mustChooseTime, SOON } from './rules'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const OPEN: Order['status'][] = ['PENDING_PAYMENT', 'CONFIRMED', 'PREPARING', 'READY']
@@ -16,11 +17,6 @@ const MAX_QTY = 20
 const SLOW_ACK_MS = 5 * 60_000
 // A cancelled or expired order stays on screen this long, so it does not just vanish.
 const SHOW_ENDED_MS = 60 * 60_000
-
-// The pickup time in the cart: as soon as possible, "later" but not chosen yet, or the time itself (ISO).
-const SOON = ''
-const LATER = 'later'
-const isTime = (pickup: string) => pickup !== SOON && pickup !== LATER
 
 type Status = ShopStatus & { payment_methods: PaymentMethod[]; pay_within_secs: number }
 
@@ -340,8 +336,7 @@ function Ordering({ session }: { session: Session }) {
   if (view === 'cart') {
     const times = pickupTimes(shop, now)
     const missed = isTime(pickup) && !pickupStillFits(shop, pickup, now)
-    // After a try without an answer the same order goes out again, whatever the clock says.
-    const noTime = (pickup === LATER || missed) && !unsure
+    const noTime = mustChooseTime(pickup, missed, unsure)
     const action = payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'
     return (
       <main className="customer">

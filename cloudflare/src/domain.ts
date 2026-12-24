@@ -1,4 +1,5 @@
 // The shop's rules: statuses, opening hours, cart and menu checks. No database or HTTP here.
+import type { PushMessage } from './push'
 
 export type Status =
   | 'PENDING_PAYMENT' | 'CONFIRMED' | 'PREPARING' | 'READY' | 'PICKED_UP' | 'CANCELLED' | 'EXPIRED'
@@ -32,6 +33,7 @@ export const tooManyWaiting = () =>
   new DomainError(409, 'too_many_waiting', `คุณมี ${MAX_WAITING} คิวที่ร้านยังไม่กดรับ รอร้านกดรับก่อนแล้วค่อยสั่งเพิ่ม`)
 export const pickupUnavailable = (first: number) =>
   new DomainError(409, 'pickup_unavailable', `เวลารับนี้เลือกไม่ได้แล้ว ตอนนี้เร็วสุดคือ ${clockOf(first)} น. เลือกเวลาใหม่ หรือเลือกเร็วที่สุด`)
+export const tooManyDevices = () => new DomainError(409, 'too_many_devices', 'มีเครื่องที่รับแจ้งเตือนครบ 5 เครื่องแล้ว')
 export const wrongPin = () => new DomainError(403, 'wrong_pin', 'PIN เจ้าของที่ใช้อยู่ตอนนี้ไม่ถูกต้อง')
 export const noPromptPay = () => invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
 export const claimed = () =>
@@ -277,17 +279,17 @@ const pickupText = (o: Ringing) => (o.pickup_at ? `รับ ${clockOf(o.pickup_
 const numbers = (list: Ringing[]) => list.slice(0, 12).map((o) => o.order_no).join(', ')
 
 /** Names no customer: it shows on a locked screen. */
-export function newOrderPush(list: Ringing[]): { title: string; body: string } {
-  if (list.length > 1) return { title: `มี ${list.length} คิวรอร้านกดรับ`, body: `คิว ${numbers(list)}` }
+export function newOrderPush(list: Ringing[]): PushMessage {
+  if (list.length > 1) return { kind: 'new', title: `มี ${list.length} คิวรอร้านกดรับ`, body: `คิว ${numbers(list)}` }
   const [o] = list
   return o.claimed_at
-    ? { title: `คิว ${o.order_no} แจ้งว่าโอนแล้ว`, body: 'เช็คยอดในแอปธนาคาร แล้วกดเงินเข้าแล้ว' }
-    : { title: `ออเดอร์ใหม่ คิว ${o.order_no}`, body: pickupText(o) + short(o) }
+    ? { kind: 'new', title: `คิว ${o.order_no} แจ้งว่าโอนแล้ว`, body: 'เช็คยอดในแอปธนาคาร แล้วกดเงินเข้าแล้ว' }
+    : { kind: 'new', title: `ออเดอร์ใหม่ คิว ${o.order_no}`, body: pickupText(o) + short(o) }
 }
-export function startPush(list: Ringing[]): { title: string; body: string } {
+export function startPush(list: Ringing[]): PushMessage {
   return list.length > 1
-    ? { title: `ถึงเวลาทำ ${list.length} คิว`, body: `คิว ${numbers(list)}` }
-    : { title: `ถึงเวลาทำคิว ${list[0].order_no}`, body: pickupText(list[0]) + short(list[0]) }
+    ? { kind: 'start', title: `ถึงเวลาทำ ${list.length} คิว`, body: `คิว ${numbers(list)}` }
+    : { kind: 'start', title: `ถึงเวลาทำคิว ${list[0].order_no}`, body: pickupText(list[0]) + short(list[0]) }
 }
 
 // ---- owner alert ----

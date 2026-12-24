@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { pickupUntil, type Settings } from '../src/domain'
 import type { Order } from '../src/store'
+import { reset } from 'cloudflare:test'
 import { api, at, codeOf, dish, inShop, line, MINUTE, newOrder, newShop } from './helpers'
 
 beforeEach(newShop) // 11:00, open 10:00-20:00, the kitchen needs 20 minutes
@@ -20,6 +21,18 @@ describe('the latest pickup time', () => {
     ['and after midnight still that night', { open_minute: 1020, close_minute: 120 }, at(24, 30), at(26)],
     ['is 12 hours away for a shop that never closes', { open_minute: 0, close_minute: 0 }, at(11, 5), at(23)],
   ])('%s', (_, over, now, want) => expect(last(over, now)).toBe(want))
+})
+
+it('cannot be chosen until the shop switches it on', async () => {
+  await reset()
+  await inShop((s, shop) => {
+    shop.clock = () => at(11)
+    expect(s.shopStatus()).toMatchObject({ pickup_on: false, pickup_lead: 20, pickup_until: null })
+    const order = newOrder('UA', 'key-1', [line(dish(s), 1)], { pickupAt: at(13) })
+    expect(codeOf(() => s.createOrder(order))).toBe('pickup_unavailable')
+    s.updateSettings({ pickup_on: true })
+    expect(codeOf(() => s.createOrder(order))).toBe('ok')
+  })
 })
 
 describe('an order for later', () => {

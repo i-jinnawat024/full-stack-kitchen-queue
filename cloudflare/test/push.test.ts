@@ -48,7 +48,7 @@ describe('an order nobody reacts to', () => {
       const id = dish(s)
       const a = s.createOrder(newOrder('UA', 'key-1', [line(id, 2)], { userName: 'สมชาย', pickupAt: at(12) })).order
       expect(s.nextDue(0, false)).toBe(at(11))
-      expect(s.takeRings()).toEqual([{ title: 'ออเดอร์ใหม่ คิว 001', body: 'รับ 12:00 น. กะเพรา x2' }]) // no name: it shows on a locked screen
+      expect(s.takeRings()).toEqual([{ kind: 'new', title: 'ออเดอร์ใหม่ คิว 001', body: 'รับ 12:00 น. กะเพรา x2' }]) // no name: it shows on a locked screen
       expect(s.takeRings()).toEqual([])
       expect(s.nextDue(0, false)).toBe(seconds(30))
       shop.clock = () => seconds(20)
@@ -67,7 +67,7 @@ describe('an order nobody reacts to', () => {
       s.addPushDevice({ ...device(), origin: 'https://x' })
       s.createOrder(newOrder('UA', 'key-1', [line(dish(s), 1)]))
       let [n, now] = [0, at(11)]
-      for (let due = s.nextDue(0, false); due !== null; due = s.nextDue(0, false)) {
+      for (let due = s.nextDue(0, false); due !== null && n < 50; due = s.nextDue(0, false)) {
         now = due
         shop.clock = () => now
         n += s.takeRings().length
@@ -97,8 +97,27 @@ describe('an order nobody reacts to', () => {
       for (const o of [later, soon]) s.transition(o.id, 'PREPARING', SHOP)
       expect(s.nextDue(0, false)).toBe(at(12, 40))
       shop.clock = () => at(12, 40)
-      expect(s.takeRings()).toEqual([{ title: 'ถึงเวลาทำคิว 001', body: 'รับ 13:00 น. กะเพรา x1' }])
+      expect(s.takeRings()).toEqual([{ kind: 'start', title: 'ถึงเวลาทำคิว 001', body: 'รับ 13:00 น. กะเพรา x1' }])
       expect([s.takeRings(), s.nextDue(0, false)]).toEqual([[], null])
+    }))
+  it('rings at the new start when the kitchen needs more or less time', () =>
+    inShop((s, shop) => {
+      s.addPushDevice({ ...device(), origin: 'https://x' })
+      const [later, soon] = [at(14), at(12)].map((pickupAt, i) => s.createOrder(newOrder(`U${i}`, `key-${i}`, [line(dish(s), 1)], { pickupAt })).order)
+      for (const o of [later, soon]) s.transition(o.id, 'PREPARING', SHOP)
+      const lead = (pickup_lead: number) => {
+        s.updateSettings({ pickup_lead })
+        return s.nextDue(0, false)
+      }
+      expect([s.nextDue(0, false), lead(30), lead(20)]).toEqual([at(11, 40), at(11, 30), at(11, 40)])
+      expect(lead(90)).toBe(at(11)) // the early one should have been started already
+      expect(titles(s.takeRings())).toEqual(['ถึงเวลาทำคิว 002'])
+      expect(s.nextDue(0, false)).toBe(at(12, 30))
+      expect(lead(100)).toBe(at(12, 20)) // and does not ring again for that
+      s.updateSettings({ close_minute: 1260 })
+      expect(s.nextDue(0, false)).toBe(at(12, 20))
+      shop.clock = () => at(12, 20)
+      expect(titles(s.takeRings())).toEqual(['ถึงเวลาทำคิว 001'])
     }))
   it('costs nothing without a device', () =>
     inShop((s) => {
@@ -128,11 +147,37 @@ describe('devices', () => {
     expect(await runDurableObjectAlarm(shopStub())).toBe(true)
     expect(sent.map(([url]) => url).sort()).toEqual([`${APPLE}ipad`, `${APPLE}old`])
     expect(await inShop((s) => s.pushDevices().map((d) => d.endpoint))).toEqual([`${APPLE}ipad`])
+    const renew = async (name: string) => (await api('/api/shop/push/renew', { method: 'POST', cookie, body: { endpoint: APPLE + name } })).json()
+    expect([await renew('ipad'), await renew('old'), await renew('other')]).toEqual([{ device: 'known' }, { device: 'gone' }, { device: 'unknown' }])
 
     expect((await api('/api/shop/push/test', { method: 'POST', cookie, body: { endpoint: `${APPLE}ipad` } })).status).toBe(204)
     expect(await errorCode(await api('/api/shop/push/test', { method: 'POST', cookie, body: { endpoint: `${APPLE}old` } }))).toBe('push_failed')
     expect((await api('/api/shop/push', { method: 'DELETE', cookie, body: { endpoint: `${APPLE}ipad` } })).status).toBe(204)
     expect(await inShop((s) => s.pushDevices())).toEqual([])
+  })
+  it('one key pair is kept for good: devices subscribed with it', () =>
+    inShop((s) => {
+      const first = { publicKey: 'a', privateKey: 'b' }
+      expect(s.keepPushKeys(first)).toEqual(first)
+      expect(s.keepPushKeys({ publicKey: 'c', privateKey: 'd' })).toEqual(first)
+    }))
+  it('ask whether they are still known, and by themselves take no other one\'s place', async () => {
+    const cookie = await staff()
+    const known = async (name: string) =>
+      (await api('/api/shop/push/renew', { method: 'POST', cookie, body: { endpoint: APPLE + name } })).json()
+    const put = (name: string, only_if_room?: boolean) => api('/api/shop/push', { method: 'PUT', cookie, body: { ...device(name), only_if_room } })
+    expect((await api('/api/shop/push/renew', { method: 'POST', body: { endpoint: `${APPLE}d0` } })).status).toBe(401)
+    expect(await known('d0')).toEqual({ device: 'unknown' })
+    for (let i = 0; i < MAX_DEVICES; i++) {
+      await inShop((_, shop) => void (shop.clock = () => seconds(i)))
+      expect((await put(`d${i}`, true)).status).toBe(204)
+    }
+    expect(await errorCode(await put('extra', true))).toBe('too_many_devices')
+    expect((await put('d0', true)).status).toBe(204) // one of them already
+    await inShop((_, shop) => void (shop.clock = () => seconds(60)))
+    expect(await known('d1')).toEqual({ device: 'known' }) // now among the latest
+    expect((await put('extra')).status).toBe(204) // someone switched it on there
+    expect([await known('d1'), await known('d2')]).toEqual([{ device: 'known' }, { device: 'unknown' }])
   })
   it('keeps the latest few', () =>
     inShop((s, shop) => {

@@ -210,7 +210,8 @@ export const api = {
     request<MenuItem>('PATCH', `/api/shop/menu/${id}`, { is_available: isAvailable }),
 
   shopPushKey: () => request<{ public_key: string }>('GET', '/api/shop/push'),
-  shopPushAdd: (device: { endpoint: string; p256dh: string; auth: string }) => request<void>('PUT', '/api/shop/push', device),
+  shopPushRenew: (endpoint: string) => request<{ device: 'known' | 'unknown' | 'gone' }>('POST', '/api/shop/push/renew', { endpoint }),
+  shopPushAdd: (device: { endpoint: string; p256dh: string; auth: string; only_if_room: boolean }) => request<void>('PUT', '/api/shop/push', device),
   shopPushRemove: (endpoint: string) => request<void>('DELETE', '/api/shop/push', { endpoint }),
   shopPushTest: (endpoint: string) => request<void>('POST', '/api/shop/push/test', { endpoint }),
 

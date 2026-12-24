@@ -50,6 +50,24 @@ describe('PINs changed on the shop page', () => {
     env.OWNER_PIN = 'deployed-again'
     expect([await works('deployed-again'), await works('forgotten'), await works('new-staff')]).toEqual([true, false, true])
   })
+  it('a deployed owner PIN that the staff already use does not make them the owner', async () => {
+    await change(await cookie('123456'), { new_shop_pin: 'new-staff' })
+    env.OWNER_PIN = 'new-staff'
+    const both = await cookie('new-staff')
+    expect(await (await api('/api/shop/settings', { cookie: both })).json()).toMatchObject({ is_owner: false })
+    expect((await change(both, { owner_pin: 'new-staff', promptpay_id: '' })).status).toBe(403)
+    env.OWNER_PIN = 'another-one'
+    expect(await errorCode(await change(await cookie('another-one'), { owner_pin: 'another-one', new_shop_pin: 'another-one' }))).toBe('invalid')
+  })
+  it('make the shop forget its devices, which a number for transfers does not', async () => {
+    const devices = () => inShop((s) => s.pushDevices().length)
+    await inShop((s) => s.addPushDevice({ endpoint: 'https://web.push.apple.com/x', p256dh: '', auth: '', origin: '' }))
+    const boss = await cookie('123456')
+    await change(boss, { promptpay_id: '0899999999' })
+    expect(await devices()).toBe(1)
+    await change(boss, { new_shop_pin: 'new-staff' })
+    expect(await devices()).toBe(0)
+  })
   it('never leave in a backup, nor as plain text in the database', async () => {
     const now = cookiesOf(await change(await cookie('123456'), { new_shop_pin: 'new-staff', new_owner_pin: 'new-owner', promptpay_id: '0899999999' }))
     const file = await (await api('/api/shop/backup', { cookie: now })).text()

@@ -231,10 +231,12 @@ const updateAccess: Handler = async (c) => {
 
 const pushKeys = async (c: Ctx) => (await shop(c, 'pushKeys')) ?? shop(c, 'keepPushKeys', await newPushKeys())
 const addDevice: Handler = async (c) => {
-  const b = await input<{ endpoint: string; p256dh: string; auth: string }>(c.req, { endpoint: is.string, p256dh: is.string, auth: is.string })
+  const b = await input<{ endpoint: string; p256dh: string; auth: string; only_if_room: boolean }>(c.req, {
+    endpoint: is.string, p256dh: is.string, auth: is.string, only_if_room: is.bool,
+  })
   const device = { endpoint: b.endpoint ?? '', p256dh: b.p256dh ?? '', auth: b.auth ?? '', origin: new URL(c.req.url).origin }
   if (!isDevice(device)) throw invalid('เบราว์เซอร์นี้รับแจ้งเตือนไม่ได้')
-  await shop(c, 'addPushDevice', device)
+  await shop(c, 'addPushDevice', device, b.only_if_room ?? false)
   return noContent()
 }
 const endpointOf = async (c: Ctx) => (await input<{ endpoint: string }>(c.req, { endpoint: is.string })).endpoint ?? ''
@@ -245,13 +247,13 @@ const testDevice: Handler = async (c) => {
   if (!device) throw failed
   let there = false
   try {
-    there = await send(device, await pushKeys(c), { title: 'แจ้งเตือนใช้ได้แล้ว', body: 'ออเดอร์ใหม่จะขึ้นแบบนี้ แม้เปิดแอปอื่นอยู่' })
+    there = await send(device, await pushKeys(c), { kind: 'test', title: 'แจ้งเตือนใช้ได้แล้ว', body: 'ออเดอร์ใหม่จะขึ้นแบบนี้ แม้เปิดแอปอื่นอยู่' })
   } catch (e) {
     console.warn('test notification failed', String(e))
     throw failed
   }
   if (!there) {
-    await shop(c, 'removePushDevice', endpoint)
+    await shop(c, 'pushDeviceGone', endpoint)
     throw failed
   }
   return noContent()
@@ -416,6 +418,7 @@ const routes: Record<string, Handler> = {
     await shop(c, 'removePushDevice', await endpointOf(c))
     return noContent()
   }),
+  'POST /api/shop/push/renew': staff(async (c) => json({ device: await shop(c, 'renewPushDevice', await endpointOf(c)) })),
   'POST /api/shop/push/test': staff(testDevice),
   'GET /api/shop/menu': staff(async (c) =>
     json({ items: await shop(c, 'menuForShop'), is_owner: isOwner(c) })),

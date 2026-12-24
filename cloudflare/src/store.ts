@@ -8,7 +8,7 @@ import { sameSecret } from './auth'
 import {
   ACTIVE, addDays, canTransition, checkCart, checkNewPin, checkOptions, checkPickup, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING, MINUTE,
   newOrderPush, noPromptPay, normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, pickupUntil, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut, startPush,
-  tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours, wrongPin,
+  tooLateToClaim, tooManyDevices, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours, wrongPin,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
 import { promptPayPayload } from './promptpay'
@@ -133,7 +133,8 @@ const MIGRATIONS = [
   ALTER TABLE orders ADD COLUMN ring_at INTEGER;
   ALTER TABLE orders ADD COLUMN rings INTEGER NOT NULL DEFAULT 0; -- times notified that it is new
   CREATE INDEX orders_ring ON orders (ring_at) WHERE ring_at IS NOT NULL;
-  ALTER TABLE shop_settings ADD COLUMN pickup_on INTEGER NOT NULL DEFAULT 1;
+  -- Off at first: a kitchen board opened before this version shows no pickup times, so those are reloaded before it is switched on.
+  ALTER TABLE shop_settings ADD COLUMN pickup_on INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE shop_settings ADD COLUMN pickup_lead INTEGER NOT NULL DEFAULT 20;
   -- What the owner set on the shop's page. NULL: the value it was deployed with counts.
   ALTER TABLE shop_settings ADD COLUMN promptpay_id TEXT; -- '' = switched off
@@ -144,7 +145,8 @@ const MIGRATIONS = [
   ALTER TABLE shop_settings ADD COLUMN push_public TEXT;
   ALTER TABLE shop_settings ADD COLUMN push_private TEXT;
   CREATE TABLE push_devices (
-    endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, origin TEXT NOT NULL, added_at INTEGER NOT NULL
+    endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, origin TEXT NOT NULL, added_at INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0 -- the push service says this address no longer works; kept to tell the device
   ) WITHOUT ROWID;
   `,
 ]
@@ -584,12 +586,23 @@ export class Store {
 
   updateSettings(patch: Partial<Settings>): Settings {
     if (this.restoringFrom() !== null) throw restoring()
-    const s = { ...this.settings(), ...patch }
+    const old = this.settings()
+    const s = { ...old, ...patch }
     if ([s.open_minute, s.close_minute].some((m) => m < 0 || m >= 24 * 60)) throw invalid('เวลาเปิดปิดไม่ถูกต้อง')
     if (s.pickup_lead < 5 || s.pickup_lead > 180) throw invalid('เวลาเตรียมอาหารต้องอยู่ระหว่าง 5-180 นาที')
     this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?, pickup_on = ?, pickup_lead = ?',
       Number(s.accepting_orders), s.open_minute, s.close_minute, Number(s.pickup_on), s.pickup_lead)
+    if (s.pickup_lead !== old.pickup_lead) this.moveStarts(s.pickup_lead * MINUTE)
     return s
+  }
+
+  /** The kitchen needs more or less time now, so accepted orders for later are started at another moment. */
+  private moveStarts(lead: number) {
+    const now = this.now()
+    // One that should have been started by now rings at once, unless it already has.
+    this.run(
+      `UPDATE orders SET ring_at = CASE WHEN pickup_at - ? > ? THEN pickup_at - ? WHEN ring_at IS NOT NULL THEN ? END
+       WHERE status = 'PREPARING' AND pickup_at IS NOT NULL`, lead, now, lead, now)
   }
 
   /** What a customer needs to know before ordering. */
@@ -615,13 +628,23 @@ export class Store {
   sessionEpoch(): string {
     return this.setting('session_epoch')!
   }
-  /** Whose PIN it is, or null for nobody's. */
+  /**
+   * Whose PIN it is, or null for nobody's. One that is both, which only a deploy can cause, is
+   * the staff's: they all know it, so it must not open what only the owner may do.
+   */
   pinRole(pin: string, deployed: DeployedPins): 'owner' | 'shop' | null {
-    const [owner, shop] = [this.setting('owner_pin'), this.setting('shop_pin')]
+    if (this.isShopPin(pin, deployed)) return 'shop'
+    return this.isOwnerPin(pin, deployed) ? 'owner' : null
+  }
+  private isShopPin(pin: string, deployed: DeployedPins): boolean {
+    const shop = this.setting('shop_pin')
+    return shop !== null ? isPin(pin, shop) : sameSecret(pin, deployed.shop)
+  }
+  private isOwnerPin(pin: string, deployed: DeployedPins): boolean {
+    const owner = this.setting('owner_pin')
     // Someone who forgot the owner's PIN deploys a new one, and that counts from then on.
     const kept = owner !== null && this.setting('owner_pin_over') === markOf(deployed.owner)
-    if (kept ? isPin(pin, owner) : sameSecret(pin, deployed.owner)) return 'owner'
-    return (shop !== null ? isPin(pin, shop) : sameSecret(pin, deployed.shop)) ? 'shop' : null
+    return kept ? isPin(pin, owner) : sameSecret(pin, deployed.owner)
   }
   /**
    * Changes PINs and the PromptPay number, for someone who knows the owner's PIN: being logged in is not
@@ -650,17 +673,13 @@ export class Store {
         this.run('UPDATE shop_settings SET shop_pin = ?', hashPin(newShopPin))
       }
       // The PIN says who it is, so it cannot belong to both.
-      const same = (newShopPin !== undefined && this.pinRole(newShopPin, deployed) !== 'shop') ||
+      const same = (newShopPin !== undefined && this.isOwnerPin(newShopPin, deployed)) ||
         (newOwnerPin !== undefined && this.isShopPin(newOwnerPin, deployed))
       if (same) throw invalid('PIN พนักงานกับ PIN เจ้าของต้องไม่เหมือนกัน')
       this.run('UPDATE shop_settings SET session_epoch = ?', randomBytes(16).toString('hex'))
       this.run('DELETE FROM push_devices') // they come back when someone logs in there again
       return { loggedOut: true }
     })
-  }
-  private isShopPin(pin: string, deployed: DeployedPins): boolean {
-    const shop = this.setting('shop_pin')
-    return shop !== null ? isPin(pin, shop) : sameSecret(pin, deployed.shop)
   }
 
   // ---- notifications on the shop's devices ----
@@ -675,14 +694,24 @@ export class Store {
     return this.pushKeys()!
   }
   pushDevices(): Device[] {
-    return this.rows('SELECT endpoint, p256dh, auth, origin FROM push_devices')
+    return this.rows('SELECT endpoint, p256dh, auth, origin FROM push_devices WHERE gone = 0')
   }
-  addPushDevice(d: Device) {
+  /** A device that comes back by itself takes no other one's place: with one too many they would push each other out all day. */
+  addPushDevice(d: Device, onlyIfRoom = false) {
+    if (onlyIfRoom && this.pushDevices().filter((x) => x.endpoint !== d.endpoint).length >= MAX_DEVICES) throw tooManyDevices()
     this.run('INSERT OR REPLACE INTO push_devices (endpoint, p256dh, auth, origin, added_at) VALUES (?, ?, ?, ?, ?)',
       d.endpoint, d.p256dh, d.auth, d.origin, this.now())
     // The latest ones stay. A device in use reports itself each time its page opens.
-    this.run('DELETE FROM push_devices WHERE endpoint NOT IN (SELECT endpoint FROM push_devices ORDER BY added_at DESC, endpoint = ? DESC LIMIT ?)',
+    this.run('DELETE FROM push_devices WHERE gone = 0 AND endpoint NOT IN (SELECT endpoint FROM push_devices WHERE gone = 0 ORDER BY added_at DESC, endpoint = ? DESC LIMIT ?)',
       d.endpoint, MAX_DEVICES)
+  }
+  /** Whether the shop still notifies this device; 'gone' when it needs a new address for that. Asking keeps it among the latest. */
+  renewPushDevice(endpoint: string): 'known' | 'unknown' | 'gone' {
+    const [d] = this.rows<{ gone: number }>('UPDATE push_devices SET added_at = ? WHERE endpoint = ? RETURNING gone', this.now(), endpoint)
+    return !d ? 'unknown' : d.gone ? 'gone' : 'known'
+  }
+  pushDeviceGone(endpoint: string) {
+    this.run('UPDATE push_devices SET gone = 1 WHERE endpoint = ?', endpoint)
   }
   removePushDevice(endpoint: string) {
     this.run('DELETE FROM push_devices WHERE endpoint = ?', endpoint)
@@ -993,6 +1022,7 @@ export class Store {
     this.run('DELETE FROM webhook_events WHERE received_at < ?', this.now() - 7 * day)
     this.run(`DELETE FROM notifications WHERE status = 'SENT' AND created_at < ?`, this.now() - 30 * day)
     this.run('DELETE FROM pin_fails WHERE at < ?', this.now() - day)
+    this.run('DELETE FROM push_devices WHERE gone = 1 AND added_at < ?', this.now() - 30 * day)
   }
 
   // ---- PIN guesses ----

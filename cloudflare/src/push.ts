@@ -15,6 +15,7 @@ export interface Device {
   origin: string // of the shop's page; tells the push service who to contact
 }
 export interface PushMessage {
+  kind: 'new' | 'start' | 'test' // web/public/sw.js: what may take its place on the screen
   title: string
   body: string
 }

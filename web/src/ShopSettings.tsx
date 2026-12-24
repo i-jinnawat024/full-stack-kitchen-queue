@@ -8,6 +8,8 @@ const toMinute = (hhmm: string) => {
   return h * 60 + m
 }
 
+type ChangeAccess = typeof api.ownerChangeAccess
+
 const BACKUP_DAYS = 7 // older than this, the settings page asks for a new one
 const LEADS = [10, 15, 20, 30, 45, 60, 90, 120]
 
@@ -15,6 +17,7 @@ export default function Settings({
   shop,
   onChange,
   onAccess,
+  changeAccess,
   muted,
   onMute,
   onTrySound,
@@ -23,6 +26,7 @@ export default function Settings({
   shop: ShopSettings
   onChange: (patch: Parameters<typeof api.shopUpdateSettings>[0]) => Promise<void>
   onAccess: (shop: ShopSettings) => void
+  changeAccess: ChangeAccess
   muted: boolean
   onMute: (muted: boolean) => void
   onTrySound: () => void
@@ -109,7 +113,7 @@ export default function Settings({
           </button>
         )}
       </section>
-      {shop.is_owner && <Access shop={shop} onDone={onAccess} />}
+      {shop.is_owner && <Access shop={shop} change={changeAccess} onDone={onAccess} />}
       {shop.is_owner && (
         <section>
           <div className="row">
@@ -144,8 +148,8 @@ function PushSection({ push }: { push: Push }) {
           <h2>แจ้งเตือนตอนเปิดแอปอื่น</h2>
           <p className="soft">ออเดอร์ใหม่เด้งบนเครื่องนี้พร้อมเสียงของเครื่อง แม้สลับไปแอปอื่นหรือล็อกจอ เตือนซ้ำจนกว่าจะมีคนกดรับ (นานสุด 25 นาที)</p>
         </div>
-        {(state === 'on' || state === 'off') && (
-          <Switch on={state === 'on'} label="แจ้งเตือนตอนเปิดแอปอื่น" disabled={busy} onChange={state === 'on' ? push.turnOff : push.turnOn} />
+        {(state === 'on' || state === 'off' || state === 'lost') && (
+          <Switch on={state !== 'off'} label="แจ้งเตือนตอนเปิดแอปอื่น" disabled={busy} onChange={state !== 'off' ? push.turnOff : push.turnOn} />
         )}
       </div>
       {state === 'install' && (
@@ -164,6 +168,14 @@ function PushSection({ push }: { push: Push }) {
       {state === 'old' && <p className="urgent">เครื่องนี้ต้องอัปเดตเป็น iPadOS หรือ iOS 16.4 ขึ้นไปก่อน</p>}
       {state === 'unsupported' && <p className="urgent">เบราว์เซอร์นี้รับแจ้งเตือนไม่ได้ ลองใช้ Chrome</p>}
       {state === 'blocked' && <p className="urgent">เครื่องนี้ปิดแจ้งเตือนของจอครัวไว้ เปิดในการตั้งค่าของเครื่อง หัวข้อการแจ้งเตือน แล้วกลับมาหน้านี้</p>}
+      {state === 'lost' && !busy && (
+        <>
+          <p className="urgent">ตอนนี้เครื่องนี้ไม่ได้รับแจ้งเตือน กดเปิดใหม่ ถ้าครบ 5 เครื่องแล้ว เครื่องที่ไม่ได้ใช้นานสุดจะหยุดแจ้งเตือนแทน</p>
+          <button className="quiet try-sound" onClick={push.turnOn}>
+            เปิดแจ้งเตือนใหม่
+          </button>
+        </>
+      )}
       {state === 'on' && (
         <button className="quiet try-sound" disabled={busy} onClick={push.test}>
           ลองแจ้งเตือน
@@ -196,7 +208,7 @@ const KINDS: Record<Kind, { title: string; label: string; note: string }> = {
 }
 
 /** PINs and where the money goes: set here, without a deploy. */
-function Access({ shop, onDone }: { shop: ShopSettings; onDone: (shop: ShopSettings) => void }) {
+function Access({ shop, change, onDone }: { shop: ShopSettings; change: ChangeAccess; onDone: (shop: ShopSettings) => void }) {
   const [open, setOpen] = useState<Kind | null>(null)
   const [done, setDone] = useState('')
   const row = (kind: Kind, name: string, value: string) => (
@@ -230,6 +242,7 @@ function Access({ shop, onDone }: { shop: ShopSettings; onDone: (shop: ShopSetti
       {open && (
         <AccessSheet
           kind={open}
+          change={change}
           value={open === 'promptpay' ? (shop.promptpay_id ?? '') : ''}
           onClose={() => setOpen(null)}
           onDone={(s) => {
@@ -243,7 +256,7 @@ function Access({ shop, onDone }: { shop: ShopSettings; onDone: (shop: ShopSetti
   )
 }
 
-function AccessSheet({ kind, value: old, onClose, onDone }: { kind: Kind; value: string; onClose: () => void; onDone: (shop: ShopSettings) => void }) {
+function AccessSheet({ kind, change, value: old, onClose, onDone }: { kind: Kind; change: ChangeAccess; value: string; onClose: () => void; onDone: (shop: ShopSettings) => void }) {
   const { title, label, note } = KINDS[kind]
   const isPin = kind !== 'promptpay'
   const [value, setValue] = useState(old)
@@ -255,9 +268,9 @@ function AccessSheet({ kind, value: old, onClose, onDone }: { kind: Kind; value:
     if (busy) return
     setBusy(true)
     setError('')
-    const change: AccessChange = kind === 'promptpay' ? { promptpay_id: value.trim() } : kind === 'shop' ? { new_shop_pin: value } : { new_owner_pin: value }
+    const what: AccessChange = kind === 'promptpay' ? { promptpay_id: value.trim() } : kind === 'shop' ? { new_shop_pin: value } : { new_owner_pin: value }
     try {
-      onDone(await api.ownerChangeAccess(pin, change))
+      onDone(await change(pin, what))
     } catch (err) {
       setError(errorText(err))
       setBusy(false)

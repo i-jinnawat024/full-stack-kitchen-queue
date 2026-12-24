@@ -5,6 +5,7 @@ import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
 import PinLogin from './PinLogin'
 import { clearNotices, pausePush, usePush } from './push'
+import { loginGuard } from './rules'
 import SalesPage from './SalesPage'
 import Settings from './ShopSettings'
 import { Confirm, Lines, type Question } from './ui'
@@ -154,6 +155,7 @@ export default function ShopPage() {
   const busy = useRef(new Set<string>())
   const loadSeq = useRef(0)
   const shownSeq = useRef(0)
+  const [guard] = useState(loginGuard)
   const soundOn = useSoundOn()
   const [muted, setMuted] = useMuted()
   const push = usePush(authed === true)
@@ -161,7 +163,9 @@ export default function ShopPage() {
   useWakeLock(authed === true)
 
   const loadOrders = useCallback(async () => {
+    if (guard.changing()) return // it loads again when that is done
     const seq = ++loadSeq.current
+    const ticket = guard.ticket()
     try {
       const { orders } = await api.shopOrders()
       // Only an answer older than the list on screen is dropped. Waiting for the
@@ -174,11 +178,11 @@ export default function ShopPage() {
       setLastSync(Date.now())
       setAuthed(true)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) setAuthed(false)
+      if (e instanceof ApiError && e.status === 401 && guard.isOver(ticket)) setAuthed(false)
       // Anything else (offline, server restarting) shows as the stale banner,
       // which also clears itself once a refresh works again.
     }
-  }, [beforeSlide])
+  }, [beforeSlide, guard])
   const loadShop = useCallback(async () => {
     try {
       setShop(await api.shopSettings())
@@ -345,6 +349,15 @@ export default function ShopPage() {
     }
   }
 
+  /** A new PIN ends the login this page had and brings another one with the answer. */
+  async function changeAccess(...args: Parameters<typeof api.ownerChangeAccess>) {
+    try {
+      return await guard.change(() => api.ownerChangeAccess(...args))
+    } finally {
+      loadOrders() // tells whether this screen is still logged in, also when the answer got lost
+    }
+  }
+
   async function logout() {
     try {
       await pausePush().catch(() => {}) // logging out matters more
@@ -445,6 +458,7 @@ export default function ShopPage() {
           key={`${shop.open_minute}-${shop.close_minute}`}
           shop={shop}
           onChange={changeShop}
+          changeAccess={changeAccess}
           onAccess={(s) => {
             setShop(s)
             push.renew() // a new PIN made the shop forget its devices
@@ -457,6 +471,14 @@ export default function ShopPage() {
       )}
       {tab === 'kitchen' && (
         <>
+          {push.state === 'lost' && !push.busy && (
+            <div className="notice bad split" role="alert">
+              <span>เครื่องนี้ไม่ได้รับแจ้งเตือนตอนเปิดแอปอื่น เปิดหน้านี้ค้างไว้ก่อน{push.error && ` (${push.error})`}</span>
+              <button className="main" onClick={push.turnOn}>
+                เปิดแจ้งเตือนใหม่
+              </button>
+            </div>
+          )}
           {hint && (push.state === 'install' || push.state === 'off') && (
             <div className="notice split">
               <span>ถ้าสลับไปแอปอื่น หน้านี้จะไม่มีเสียง เปิดแจ้งเตือนไว้เพื่อไม่ให้พลาดออเดอร์</span>

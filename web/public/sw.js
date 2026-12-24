@@ -5,16 +5,19 @@ self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()))
 
 self.addEventListener('push', (e) => e.waitUntil(show(e.data)))
 async function show(data) {
-  let message = { title: 'มีออเดอร์รออยู่', body: 'แตะเพื่อเปิดจอครัว' }
+  let message = { kind: 'new', title: 'มีออเดอร์รออยู่', body: 'แตะเพื่อเปิดจอครัว' }
   try {
     message = data.json()
   } catch {
     // every push must show something, or the browser stops them
   }
-  // The new one replaces the old. Not with "tag": then some devices stay silent the second time.
-  for (const old of await self.registration.getNotifications()) old.close()
+  // News of waiting orders replaces the news before it. Not with "tag": then some devices stay silent the
+  // second time. The others stay: that it is time to start on an order is said only once.
+  if (message.kind === 'new') {
+    for (const old of await self.registration.getNotifications()) if (old.data?.kind === 'new') old.close()
+  }
   await self.registration.showNotification(message.title, {
-    body: message.body, lang: 'th', icon: '/icon-192.png', requireInteraction: true,
+    body: message.body, lang: 'th', icon: '/icon-192.png', requireInteraction: true, data: { kind: message.kind },
   })
 }
 
