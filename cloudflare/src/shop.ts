@@ -4,8 +4,8 @@ import { DurableObject } from 'cloudflare:workers'
 import { loadConfig, type Env } from './config'
 import { DomainError } from './domain'
 import { backoffMs, isReachable, isRetryable, push } from './line'
-import { send, type Device, type PushKeys, type PushMessage } from './push'
-import { Store, type Notification } from './store'
+import { send, type PushKeys } from './push'
+import { Store, type Notification, type Ring } from './store'
 
 const MAX_ATTEMPTS = 5
 const PUSHES_PER_ALARM = 20 // two requests each, and the free plan allows 50 per run; the rest go in the next one
@@ -17,7 +17,7 @@ export type ShopMethod =
   | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu' | 'setPhoto' | 'photo'
   | 'backupStart' | 'backupPhoto' | 'backupOrders' | 'backupEnd' | 'backupAt' | 'restoreStart' | 'restoreLine'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
-  | 'promptPayId' | 'pinRole' | 'sessionEpoch' | 'updateAccess'
+  | 'promptPayId' | 'login' | 'sessionEpoch' | 'updateAccess'
   | 'pushKeys' | 'keepPushKeys' | 'pushDevices' | 'addPushDevice' | 'renewPushDevice' | 'pushDeviceGone' | 'removePushDevice'
 // These change what the kitchen board shows.
 const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings', 'updateAccess', 'restoreStart', 'restoreLine']
@@ -89,20 +89,22 @@ export class Shop extends DurableObject<Env> {
 
     const messages = this.store.takeNotifications(PUSHES_PER_ALARM)
     const rings = this.store.takeRings()
-    const devices = rings.length > 0 ? this.store.pushDevices() : []
     const keys = this.store.pushKeys()
     await Promise.all([
       ...messages.map((n) => this.deliver(n, cfg.accessToken)),
-      ...devices.flatMap((d) => rings.map((r) => this.ring(d, keys, r))),
+      ...rings.map((r) => this.ring(r, keys)),
     ])
     if (stale.length > 0 || messages.length > 0) this.tellScreens() // expired orders, and whether a LINE message arrived
     await this.schedule()
   }
 
-  /** Not tried again when it fails: the order rings again soon anyway. */
-  private async ring(device: Device, keys: PushKeys | null, message: PushMessage) {
+  /** When it fails, the next ring is the next try. */
+  private async ring(ring: Ring, keys: PushKeys | null) {
+    const { device, message } = ring
     try {
-      if (keys && !(await send(device, keys, message))) this.store.pushDeviceGone(device.endpoint)
+      if (!keys) return
+      if (await send(device, keys, message)) this.store.startsTold(ring)
+      else this.store.pushDeviceGone(device.endpoint)
     } catch (e) {
       console.warn('notifying a device failed', new URL(device.endpoint).hostname, String(e))
     }

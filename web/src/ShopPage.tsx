@@ -4,7 +4,7 @@ import { CatNap, LittleWok } from './art'
 import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
 import PinLogin from './PinLogin'
-import { clearNotices, pausePush, usePush } from './push'
+import { clearNotices, pausePush, resumePush, usePush } from './push'
 import { loginGuard } from './rules'
 import SalesPage from './SalesPage'
 import Settings from './ShopSettings'
@@ -163,11 +163,9 @@ export default function ShopPage() {
   useWakeLock(authed === true)
 
   const loadOrders = useCallback(async () => {
-    if (guard.changing()) return // it loads again when that is done
     const seq = ++loadSeq.current
-    const ticket = guard.ticket()
     try {
-      const { orders } = await api.shopOrders()
+      const { orders } = await guard.ask(api.shopOrders)
       // Only an answer older than the list on screen is dropped. Waiting for the
       // newest one would show nothing at all when answers take longer than the polling.
       if (seq < shownSeq.current) return
@@ -178,7 +176,7 @@ export default function ShopPage() {
       setLastSync(Date.now())
       setAuthed(true)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401 && guard.isOver(ticket)) setAuthed(false)
+      if (e instanceof ApiError && e.status === 401) setAuthed(false)
       // Anything else (offline, server restarting) shows as the stale banner,
       // which also clears itself once a refresh works again.
     }
@@ -350,13 +348,11 @@ export default function ShopPage() {
   }
 
   /** A new PIN ends the login this page had and brings another one with the answer. */
-  async function changeAccess(...args: Parameters<typeof api.ownerChangeAccess>) {
-    try {
-      return await guard.change(() => api.ownerChangeAccess(...args))
-    } finally {
+  const changeAccess = (...args: Parameters<typeof api.ownerChangeAccess>) =>
+    guard.change(() => api.ownerChangeAccess(...args), () => {
       loadOrders() // tells whether this screen is still logged in, also when the answer got lost
-    }
-  }
+      push.renew() // a new PIN made the shop forget its devices
+    })
 
   async function logout() {
     try {
@@ -365,8 +361,11 @@ export default function ShopPage() {
       setShop(null)
       setTab('kitchen')
       setAuthed(false)
+      setError('') // from an earlier try
     } catch (e) {
       setError(errorText(e))
+      resumePush() // still logged in
+      push.renew()
     }
   }
 
@@ -459,10 +458,7 @@ export default function ShopPage() {
           shop={shop}
           onChange={changeShop}
           changeAccess={changeAccess}
-          onAccess={(s) => {
-            setShop(s)
-            push.renew() // a new PIN made the shop forget its devices
-          }}
+          onAccess={setShop}
           muted={muted}
           onMute={setMuted}
           onTrySound={beep}
@@ -471,12 +467,22 @@ export default function ShopPage() {
       )}
       {tab === 'kitchen' && (
         <>
-          {push.state === 'lost' && !push.busy && (
+          {push.silent && !push.busy && (
             <div className="notice bad split" role="alert">
-              <span>เครื่องนี้ไม่ได้รับแจ้งเตือนตอนเปิดแอปอื่น เปิดหน้านี้ค้างไว้ก่อน{push.error && ` (${push.error})`}</span>
-              <button className="main" onClick={push.turnOn}>
-                เปิดแจ้งเตือนใหม่
-              </button>
+              <span>
+                เครื่องนี้ไม่ได้รับแจ้งเตือนตอนเปิดแอปอื่น เปิดหน้านี้ค้างไว้ก่อน
+                {push.state === 'blocked' ? ' แล้วเปิดการแจ้งเตือนของจอครัวในการตั้งค่าของเครื่อง' : push.error && ` (${push.error})`}
+              </span>
+              {push.state === 'lost' && (
+                <button className="main" onClick={push.turnOn}>
+                  เปิดแจ้งเตือนใหม่
+                </button>
+              )}
+              {push.state === 'blocked' && (
+                <button className="text" onClick={push.turnOff}>
+                  ไม่ใช้แจ้งเตือน
+                </button>
+              )}
             </div>
           )}
           {hint && (push.state === 'install' || push.state === 'off') && (

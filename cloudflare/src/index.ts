@@ -185,12 +185,12 @@ async function guess<T>(c: Ctx, check: () => Promise<T>): Promise<T> {
 /** One login for everybody: the PIN says who it is. */
 const login: Handler = async (c) => {
   const { pin } = await input<{ pin: string }>(c.req, { pin: is.string })
-  const role = await guess(c, async () => {
-    const role = await shop(c, 'pinRole', pin ?? '', deployedPins(c))
-    if (!role) throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
-    return role
+  const { role, epoch } = await guess(c, async () => {
+    const who = await shop(c, 'login', pin ?? '', deployedPins(c))
+    if (!who) throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
+    return who
   })
-  c.epoch = await shop(c, 'sessionEpoch')
+  c.epoch = epoch
   startSession(c, 'shop')
   if (role === 'owner') startSession(c, 'owner')
   else endSession(c, 'owner') // staff taking over the owner's screen
@@ -217,10 +217,10 @@ const updateAccess: Handler = async (c) => {
   })
   const change = { newShopPin: b.new_shop_pin ?? undefined, newOwnerPin: b.new_owner_pin ?? undefined, promptPayId: b.promptpay_id ?? undefined }
   if (Object.values(change).every((v) => v === undefined)) throw invalid('nothing to change')
-  const { loggedOut } = await guess(c, () => shop(c, 'updateAccess', { ownerPin: b.owner_pin ?? '', ...change }, deployedPins(c)))
+  const { newEpoch } = await guess(c, () => shop(c, 'updateAccess', { ownerPin: b.owner_pin ?? '', ...change }, deployedPins(c)))
   const res = await shopSettings(c) // still by the old login
-  if (loggedOut) { // everyone but this screen
-    c.epoch = await shop(c, 'sessionEpoch')
+  if (newEpoch !== null) { // everyone but this screen is logged out
+    c.epoch = newEpoch
     startSession(c, 'shop')
     startSession(c, 'owner')
   }
@@ -236,7 +236,7 @@ const addDevice: Handler = async (c) => {
   })
   const device = { endpoint: b.endpoint ?? '', p256dh: b.p256dh ?? '', auth: b.auth ?? '', origin: new URL(c.req.url).origin }
   if (!isDevice(device)) throw invalid('เบราว์เซอร์นี้รับแจ้งเตือนไม่ได้')
-  await shop(c, 'addPushDevice', device, b.only_if_room ?? false)
+  await shop(c, 'addPushDevice', device, b.only_if_room ?? false, c.epoch)
   return noContent()
 }
 const endpointOf = async (c: Ctx) => (await input<{ endpoint: string }>(c.req, { endpoint: is.string })).endpoint ?? ''

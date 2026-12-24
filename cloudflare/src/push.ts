@@ -21,7 +21,8 @@ export interface PushMessage {
 }
 
 const CURVE = { name: 'ECDH', namedCurve: 'P-256' }
-const TTL_S = 120 // an order that rang this long ago has rung again since
+// How long the push service keeps it for a device it cannot reach. A new order has rung again by then; "time to start" has not.
+const TTL_S = { new: 120, test: 120, start: 15 * 60 }
 const encoder = new TextEncoder()
 const b64 = (data: ArrayBuffer | Uint8Array) => Buffer.from(data as Uint8Array).toString('base64url')
 const bytes = (text: string) => new Uint8Array(Buffer.from(text, 'base64url'))
@@ -92,7 +93,7 @@ export async function send(device: Device, keys: PushKeys, message: PushMessage)
       Authorization: await authorization(device, keys, Date.now()),
       'Content-Encoding': 'aes128gcm',
       'Content-Type': 'application/octet-stream',
-      TTL: String(TTL_S),
+      TTL: String(TTL_S[message.kind]),
       Urgency: 'high',
     },
     body: await encrypt(JSON.stringify(message), device),

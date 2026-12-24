@@ -7,7 +7,7 @@ import { EmptyPlate, OpenArt, OrderScene } from './art'
 import { ClosedSign } from './ClosedSign'
 import { History } from './History'
 import { Icon } from './icons'
-import { isTime, LATER, mustChooseTime, SOON } from './rules'
+import { isTime, LATER, mustChooseTime, orderButton, SOON } from './rules'
 import { Confirm, Lines, Sheet, Stepper, type Question } from './ui'
 
 const OPEN: Order['status'][] = ['PENDING_PAYMENT', 'CONFIRMED', 'PREPARING', 'READY']
@@ -336,7 +336,7 @@ function Ordering({ session }: { session: Session }) {
   if (view === 'cart') {
     const times = pickupTimes(shop, now)
     const missed = isTime(pickup) && !pickupStillFits(shop, pickup, now)
-    const noTime = mustChooseTime(pickup, missed, unsure)
+    const button = orderButton({ submitting, empty: cart.length === 0, mustChoose: mustChooseTime(pickup, missed, unsure), open: shop.open, unsure })
     const action = payment === 'promptpay' ? 'สั่งแล้วไปโอนเงิน' : 'สั่งเลย'
     return (
       <main className="customer">
@@ -411,8 +411,8 @@ function Ordering({ session }: { session: Session }) {
         <div className="dock">
           {errorNote}
           {!shop.open && !unsure && <p className="notice">{closedText}</p>}
-          <button className="main wide" disabled={submitting || cart.length === 0 || noTime || (!shop.open && !unsure)} onClick={submit}>
-            <span>{submitting ? 'กำลังส่ง…' : noTime ? 'เลือกเวลารับก่อน' : isTime(pickup) ? `${action} รับ ${clock(pickup)} น.` : action}</span>
+          <button className="main wide" disabled={button.disabled} onClick={submit}>
+            <span>{button.says === 'sending' ? 'กำลังส่ง…' : button.says === 'choose a time' ? 'เลือกเวลารับก่อน' : isTime(pickup) ? `${action} รับ ${clock(pickup)} น.` : action}</span>
             <span>{baht(total)}</span>
           </button>
         </div>

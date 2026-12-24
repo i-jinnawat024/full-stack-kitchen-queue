@@ -8,7 +8,7 @@ import { sameSecret } from './auth'
 import {
   ACTIVE, addDays, canTransition, checkCart, checkNewPin, checkOptions, checkPickup, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING, MINUTE,
   newOrderPush, noPromptPay, normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, pickupUntil, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut, startPush,
-  tooLateToClaim, tooManyDevices, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours, wrongPin,
+  loggedOut, tooLateToClaim, tooManyDevices, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours, wrongPin,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
 import { promptPayPayload } from './promptpay'
@@ -148,6 +148,11 @@ const MIGRATIONS = [
     endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, origin TEXT NOT NULL, added_at INTEGER NOT NULL,
     gone INTEGER NOT NULL DEFAULT 0 -- the push service says this address no longer works; kept to tell the device
   ) WITHOUT ROWID;
+  -- "Time to start" on its way to a device: said once, so it is tried again until it is delivered.
+  CREATE TABLE start_rings (
+    endpoint TEXT NOT NULL, order_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+    PRIMARY KEY (endpoint, order_id)
+  ) WITHOUT ROWID;
   `,
 ]
 
@@ -192,8 +197,15 @@ type BackupLine =
 export const MAX_DEVICES = 5 // each one costs a request per notification, and the free plan allows 50 at a time
 /** Until the next notification about an order nobody has reacted to, or null to stop: after about 25 minutes. */
 const nextRing = (rings: number) => (rings < 10 ? 30_000 : rings < 20 ? 2 * MINUTE : null)
+const START_TRIES = 6
+const START_AGAIN_MS = 30_000
 const RINGING = `seen_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED')`
 const REVIVE_MS = 24 * 3_600_000 // how long the shop can bring back an expired order
+export interface Ring {
+  device: Device
+  message: PushMessage
+  starts: string[] // orders it says to start on
+}
 export type MyOrder = Order & { ahead: number } // orders in front of it
 
 export interface MenuItem {
@@ -603,6 +615,7 @@ export class Store {
     this.run(
       `UPDATE orders SET ring_at = CASE WHEN pickup_at - ? > ? THEN pickup_at - ? WHEN ring_at IS NOT NULL THEN ? END
        WHERE status = 'PREPARING' AND pickup_at IS NOT NULL`, lead, now, lead, now)
+    this.run('DELETE FROM start_rings WHERE order_id IN (SELECT id FROM orders WHERE ring_at IS NOT NULL)') // told again then
   }
 
   /** What a customer needs to know before ordering. */
@@ -636,6 +649,11 @@ export class Store {
     if (this.isShopPin(pin, deployed)) return 'shop'
     return this.isOwnerPin(pin, deployed) ? 'owner' : null
   }
+  /** Whose PIN it is and what its login is made of, in one go: a PIN changed in between must not leave the old one logged in. */
+  login(pin: string, deployed: DeployedPins): { role: 'owner' | 'shop'; epoch: string } | null {
+    const role = this.pinRole(pin, deployed)
+    return role && { role, epoch: this.sessionEpoch() }
+  }
   private isShopPin(pin: string, deployed: DeployedPins): boolean {
     const shop = this.setting('shop_pin')
     return shop !== null ? isPin(pin, shop) : sameSecret(pin, deployed.shop)
@@ -650,7 +668,7 @@ export class Store {
    * Changes PINs and the PromptPay number, for someone who knows the owner's PIN: being logged in is not
    * enough, because a tablet stays logged in all day. A new PIN logs every screen out.
    */
-  updateAccess(input: AccessInput, deployed: DeployedPins): { loggedOut: boolean } {
+  updateAccess(input: AccessInput, deployed: DeployedPins): { newEpoch: string | null } {
     if (this.pinRole(input.ownerPin, deployed) !== 'owner') throw wrongPin()
     const { newShopPin, newOwnerPin, promptPayId } = input
     return this.tx(() => {
@@ -663,7 +681,7 @@ export class Store {
         }
         this.run('UPDATE shop_settings SET promptpay_id = ?', id)
       }
-      if (newOwnerPin === undefined && newShopPin === undefined) return { loggedOut: false }
+      if (newOwnerPin === undefined && newShopPin === undefined) return { newEpoch: null }
       if (newOwnerPin !== undefined) {
         checkNewPin(newOwnerPin)
         this.run('UPDATE shop_settings SET owner_pin = ?, owner_pin_over = ?', hashPin(newOwnerPin), markOf(deployed.owner))
@@ -676,9 +694,10 @@ export class Store {
       const same = (newShopPin !== undefined && this.isOwnerPin(newShopPin, deployed)) ||
         (newOwnerPin !== undefined && this.isShopPin(newOwnerPin, deployed))
       if (same) throw invalid('PIN พนักงานกับ PIN เจ้าของต้องไม่เหมือนกัน')
-      this.run('UPDATE shop_settings SET session_epoch = ?', randomBytes(16).toString('hex'))
+      const newEpoch = randomBytes(16).toString('hex')
+      this.run('UPDATE shop_settings SET session_epoch = ?', newEpoch)
       this.run('DELETE FROM push_devices') // they come back when someone logs in there again
-      return { loggedOut: true }
+      return { newEpoch }
     })
   }
 
@@ -697,7 +716,8 @@ export class Store {
     return this.rows('SELECT endpoint, p256dh, auth, origin FROM push_devices WHERE gone = 0')
   }
   /** A device that comes back by itself takes no other one's place: with one too many they would push each other out all day. */
-  addPushDevice(d: Device, onlyIfRoom = false) {
+  addPushDevice(d: Device, onlyIfRoom = false, epoch = this.sessionEpoch()) {
+    if (epoch !== this.sessionEpoch()) throw loggedOut() // by a new PIN, while this was on its way
     if (onlyIfRoom && this.pushDevices().filter((x) => x.endpoint !== d.endpoint).length >= MAX_DEVICES) throw tooManyDevices()
     this.run('INSERT OR REPLACE INTO push_devices (endpoint, p256dh, auth, origin, added_at) VALUES (?, ?, ?, ?, ?)',
       d.endpoint, d.p256dh, d.auth, d.origin, this.now())
@@ -716,28 +736,48 @@ export class Store {
   removePushDevice(endpoint: string) {
     this.run('DELETE FROM push_devices WHERE endpoint = ?', endpoint)
   }
-  /** What to tell the shop's devices now. An order nobody reacts to is told again and again. */
-  takeRings(): PushMessage[] {
-    if (this.pushDevices().length === 0) return []
+  /** What to tell which device now. An order nobody reacts to is told again and again. */
+  takeRings(): Ring[] {
     return this.tx(() => {
       const now = this.now()
-      const out: PushMessage[] = []
-      // All of them together, so that several orders do not each ring in their own rhythm.
-      const [{ n }] = this.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM orders WHERE ${RINGING} AND ring_at <= ?`, now)
-      if (n > 0) {
-        const fresh = this.orders(`WHERE ${RINGING} AND ring_at IS NOT NULL ORDER BY created_at, order_no`)
-        out.push(newOrderPush(fresh))
-        for (const { id } of fresh) {
-          const [{ rings }] = this.rows<{ rings: number }>('UPDATE orders SET rings = rings + 1 WHERE id = ? RETURNING rings', id)
-          const wait = nextRing(rings)
-          this.run('UPDATE orders SET ring_at = ? WHERE id = ?', wait && now + wait, id)
+      const devices = this.pushDevices()
+      const out: Ring[] = []
+      if (devices.length > 0) {
+        // All of them together, so that several orders do not each ring in their own rhythm.
+        const [{ n }] = this.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM orders WHERE ${RINGING} AND ring_at <= ?`, now)
+        if (n > 0) {
+          const fresh = this.orders(`WHERE ${RINGING} AND ring_at IS NOT NULL ORDER BY created_at, order_no`)
+          const message = newOrderPush(fresh)
+          out.push(...devices.map((device) => ({ device, message, starts: [] })))
+          for (const { id } of fresh) {
+            const [{ rings }] = this.rows<{ rings: number }>('UPDATE orders SET rings = rings + 1 WHERE id = ? RETURNING rings', id)
+            const wait = nextRing(rings)
+            this.run('UPDATE orders SET ring_at = ? WHERE id = ?', wait && now + wait, id)
+          }
+        }
+        this.run(
+          `INSERT OR REPLACE INTO start_rings (endpoint, order_id, next_at)
+           SELECT d.endpoint, o.id, ? FROM orders o, push_devices d WHERE o.status = 'PREPARING' AND o.ring_at <= ? AND d.gone = 0`, now, now)
+        this.run('UPDATE orders SET ring_at = NULL WHERE ring_at <= ?', now)
+      }
+      // Whatever is due here is counted or dropped: a row left as it was would wake the shop without end.
+      this.run(
+        `DELETE FROM start_rings WHERE attempts >= ? AND next_at <= ? OR endpoint NOT IN (SELECT endpoint FROM push_devices WHERE gone = 0)
+         OR order_id NOT IN (SELECT id FROM orders WHERE status = 'PREPARING' AND pickup_at > ?)`, START_TRIES, now, now)
+      for (const device of devices) {
+        const starts = this.rows<{ order_id: string }>(
+          'UPDATE start_rings SET attempts = attempts + 1, next_at = ? WHERE endpoint = ? AND next_at <= ? RETURNING order_id',
+          now + START_AGAIN_MS, device.endpoint, now).map((r) => r.order_id)
+        if (starts.length > 0) {
+          out.push({ device, message: startPush(this.orders(`WHERE id IN (${marks(starts)}) ORDER BY pickup_at, order_no`, ...starts)), starts })
         }
       }
-      const start = this.orders(`WHERE status = 'PREPARING' AND ring_at <= ? AND pickup_at > ? ORDER BY pickup_at, order_no`, now, now)
-      if (start.length > 0) out.push(startPush(start))
-      this.run(`UPDATE orders SET ring_at = NULL WHERE ring_at <= ?`, now)
       return out
     })
+  }
+  /** It arrived there. */
+  startsTold({ device, starts }: Ring) {
+    for (const id of starts) this.run('DELETE FROM start_rings WHERE endpoint = ? AND order_id = ?', device.endpoint, id)
   }
 
   // ---- menu ----
@@ -1005,7 +1045,8 @@ export class Store {
       min(`SELECT MIN(pay_by) AS t FROM orders WHERE status = 'PENDING_PAYMENT'`),
       unseen === null ? null : unseen + alertAfterMs,
       min(`SELECT MIN(next_attempt_at) AS t FROM notifications WHERE status = 'PENDING'`),
-      min('SELECT MIN(ring_at) AS t FROM orders WHERE ring_at IS NOT NULL AND EXISTS (SELECT 1 FROM push_devices)'),
+      min('SELECT MIN(ring_at) AS t FROM orders WHERE ring_at IS NOT NULL AND EXISTS (SELECT 1 FROM push_devices WHERE gone = 0)'), // the same devices as takeRings
+      min('SELECT MIN(next_at) AS t FROM start_rings'),
     ].filter((t) => t !== null)
     return due.length ? Math.min(...due) : null
   }

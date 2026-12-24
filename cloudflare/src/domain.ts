@@ -34,6 +34,7 @@ export const tooManyWaiting = () =>
 export const pickupUnavailable = (first: number) =>
   new DomainError(409, 'pickup_unavailable', `เวลารับนี้เลือกไม่ได้แล้ว ตอนนี้เร็วสุดคือ ${clockOf(first)} น. เลือกเวลาใหม่ หรือเลือกเร็วที่สุด`)
 export const tooManyDevices = () => new DomainError(409, 'too_many_devices', 'มีเครื่องที่รับแจ้งเตือนครบ 5 เครื่องแล้ว')
+export const loggedOut = () => new DomainError(401, 'unauthorized', 'กรุณาใส่ PIN ร้าน')
 export const wrongPin = () => new DomainError(403, 'wrong_pin', 'PIN เจ้าของที่ใช้อยู่ตอนนี้ไม่ถูกต้อง')
 export const noPromptPay = () => invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
 export const claimed = () =>

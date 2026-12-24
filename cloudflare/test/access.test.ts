@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { api, cookiesOf, dish, env, errorCode, inShop, newShop, type Req } from './helpers'
+import { api, codeOf, cookiesOf, dish, env, errorCode, inShop, newShop, type Req } from './helpers'
 
 beforeEach(newShop)
 afterEach(() => {
@@ -23,6 +23,19 @@ describe('PINs changed on the shop page', () => {
     for (const [pin, ok] of [['new-staff', true], ['new-owner', true], ['1234', false], ['123456', false]] as const) expect([pin, await works(pin)]).toEqual([pin, ok])
     expect(await (await api('/api/shop/settings', { cookie: await cookie('new-staff') })).json()).toMatchObject({ is_owner: false })
   })
+  it('a login on its way when the PIN changes counts for nothing', () =>
+    inShop((s) => {
+      const pins = { shop: '1234', owner: '123456' }
+      const old = s.login('1234', pins)!
+      expect(old).toEqual({ role: 'shop', epoch: s.sessionEpoch() })
+      const { newEpoch } = s.updateAccess({ ownerPin: '123456', newShopPin: 'new-staff' }, pins)
+      expect(newEpoch).toBe(s.sessionEpoch())
+      expect(old.epoch).not.toBe(newEpoch)
+      expect(s.login('1234', pins)).toBeNull()
+      const device = { endpoint: 'https://web.push.apple.com/x', p256dh: '', auth: '', origin: '' }
+      expect(codeOf(() => s.addPushDevice(device, false, old.epoch))).toBe('unauthorized')
+      expect(s.pushDevices()).toEqual([])
+    }))
   it('one alone leaves the other as it was', async () => {
     await change(await cookie('123456'), { new_shop_pin: 'new-staff' })
     expect([await works('new-staff'), await works('123456'), await works('1234')]).toEqual([true, true, false])

@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from './api'
-import { deviceState, type DeviceState } from './rules'
+import { pushDevice, type Address } from './device'
+import { deviceState, pushState } from './rules'
 
 /**
  * Notifications for new orders while another app is open. A page in the
  * background makes no sound (iPads stop it altogether), so these come from the
  * device itself. An iPad or iPhone has them only for a page on its home screen.
  */
-export type PushState = DeviceState | 'lost' // switched on here, but the shop does not notify this device
-
 const WANTED = 'kitchen-push' // this device's choice, kept over logins and new PINs
 const RENEW_MS = 5 * 60_000
 const PATIENCE_MS = 5_000 // logging out does not wait longer for the browser
 
+const isWanted = () => localStorage.getItem(WANTED) === '1'
 const stateNow = () =>
   deviceState({
     userAgent: navigator.userAgent,
@@ -20,57 +20,52 @@ const stateNow = () =>
     onHomeScreen: matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true,
     hasPush: 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
     permission: 'Notification' in window ? Notification.permission : 'default',
-    wanted: localStorage.getItem(WANTED) === '1',
+    wanted: isWanted(),
   })
 
 const registration = () => navigator.serviceWorker.getRegistration('/shop')
 const keyText = (key: ArrayBuffer | null) =>
   btoa(String.fromCharCode(...new Uint8Array(key ?? new ArrayBuffer()))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
 
-// One after the other: a renewal must not sign a device up again while it is being switched off.
-let last: Promise<unknown> = Promise.resolve()
-function inTurn<T>(job: () => Promise<T>): Promise<T> {
-  const mine = last.then(job, job)
-  last = mine.catch(() => {})
-  return mine
-}
+const address = (sub: PushSubscription): Address => ({
+  endpoint: sub.endpoint,
+  p256dh: keyText(sub.getKey('p256dh')),
+  auth: keyText(sub.getKey('auth')),
+  shopKey: keyText(sub.options.applicationServerKey),
+  unsubscribe: () => sub.unsubscribe(),
+})
+const thisDevice = pushDevice(
+  {
+    address: async () => {
+      const sub = await (await registration())?.pushManager.getSubscription()
+      return sub ? address(sub) : null
+    },
+    subscribe: async (shopKey) => {
+      const { pushManager } = await navigator.serviceWorker.ready
+      return address(await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: shopKey }))
+    },
+  },
+  {
+    key: async () => {
+      await navigator.serviceWorker.register('/sw.js', { scope: '/shop' }) // also brings a new version of it
+      return (await api.shopPushKey()).public_key
+    },
+    renew: async (endpoint) => (await api.shopPushRenew(endpoint)).device,
+    add: ({ endpoint, p256dh, auth }, only_if_room) => api.shopPushAdd({ endpoint, p256dh, auth, only_if_room }),
+    remove: (endpoint) => api.shopPushRemove(endpoint),
+  },
+  () => stateNow() === 'on',
+)
 
 /**
- * Tells the shop where this device is reached, and returns that address. By itself (not `asked` for by
- * a person) it takes no other device's place. `forgotten` runs when the shop turns out not to know it.
+ * Before logging out: a device nobody is logged in on must not go on showing orders. It comes back
+ * with the next login, or with `resumePush` when logging out did not work.
  */
-async function signUp(asked: boolean, forgotten: () => void): Promise<string> {
-  await navigator.serviceWorker.register('/sw.js', { scope: '/shop' })
-  const { pushManager } = await navigator.serviceWorker.ready
-  const { public_key } = await api.shopPushKey()
-  let sub = await pushManager.getSubscription()
-  if (sub) {
-    const sameShop = keyText(sub.options.applicationServerKey) === public_key // or one that was set up anew
-    const device = sameShop ? (await api.shopPushRenew(sub.endpoint)).device : 'gone'
-    if (device === 'known') return sub.endpoint
-    if (device === 'gone') { // the browser may still hold on to an address that has stopped working
-      await sub.unsubscribe()
-      sub = null
-    }
-  }
-  forgotten()
-  sub ??= await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: public_key })
-  await api.shopPushAdd({ endpoint: sub.endpoint, p256dh: keyText(sub.getKey('p256dh')), auth: keyText(sub.getKey('auth')), only_if_room: !asked })
-  return sub.endpoint
-}
-
-async function drop() {
-  const sub = await (await registration())?.pushManager.getSubscription()
-  if (!sub) return
-  await api.shopPushRemove(sub.endpoint).catch(() => {})
-  await sub.unsubscribe()
-}
-
-/** Before logging out: a device nobody is logged in on must not go on showing orders. It comes back with the next login. */
 export async function pausePush() {
-  if (stateNow() !== 'on') return
-  await Promise.race([inTurn(drop), new Promise((done) => setTimeout(done, PATIENCE_MS))])
+  if (!('serviceWorker' in navigator)) return
+  await Promise.race([thisDevice.pause(), new Promise((done) => setTimeout(done, PATIENCE_MS))])
 }
+export const resumePush = () => thisDevice.resume()
 
 /** Takes the notifications away once the orders are dealt with. */
 export async function clearNotices() {
@@ -91,12 +86,17 @@ export function usePush(authed: boolean) {
   }, [])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const state: PushState = device === 'on' && known === false ? 'lost' : device
+  const [wanted, setWanted] = useState(isWanted)
+  const look = useCallback(() => { // it may have changed in the device's settings
+    setDevice(stateNow())
+    setWanted(isWanted())
+  }, [])
+  const { state, silent } = pushState(device, wanted, known)
 
   const join = useCallback(async (asked: boolean) => {
     let forgotten = false
     try {
-      const endpoint = await inTurn(async () => (stateNow() === 'on' ? signUp(asked, () => (forgotten = true)) : null))
+      const endpoint = await thisDevice.join(asked, () => (forgotten = true))
       if (endpoint) setKnown(true)
       setError('')
       return endpoint
@@ -105,9 +105,9 @@ export function usePush(authed: boolean) {
       setKnown(knownNow.current === true && !forgotten && noAnswer(e))
       throw e
     } finally {
-      setDevice(stateNow())
+      look()
     }
-  }, [setKnown])
+  }, [setKnown, look])
   const run = useCallback(async (job: () => Promise<unknown>) => {
     setBusy(true)
     setError('')
@@ -116,28 +116,28 @@ export function usePush(authed: boolean) {
     } catch (e) {
       setError(`ตั้งแจ้งเตือนไม่สำเร็จ ${errorText(e)}`)
     } finally {
-      setDevice(stateNow())
+      look()
       setBusy(false)
     }
-  }, [])
+  }, [look])
 
   /** Asks the shop whether it still notifies this device, and signs it up again if not. */
   const renew = useCallback(async () => {
-    if (stateNow() !== 'on') return setDevice(stateNow()) // it may have changed in the device's settings
     await join(false).catch((e) => setError(knownNow.current ? '' : errorText(e)))
   }, [join])
   // With every login, whenever someone comes back to the page, and now and then.
   useEffect(() => {
     if (!authed) return
-    const look = () => {
+    resumePush()
+    const check = () => {
       if (document.visibilityState === 'visible') renew()
     }
-    look()
-    const t = setInterval(look, RENEW_MS)
-    document.addEventListener('visibilitychange', look)
+    check()
+    const t = setInterval(check, RENEW_MS)
+    document.addEventListener('visibilitychange', check)
     return () => {
       clearInterval(t)
-      document.removeEventListener('visibilitychange', look)
+      document.removeEventListener('visibilitychange', check)
     }
   }, [authed, renew])
 
@@ -154,7 +154,7 @@ export function usePush(authed: boolean) {
     run(async () => {
       localStorage.removeItem(WANTED)
       setKnown(null)
-      await inTurn(drop)
+      await thisDevice.leave()
     })
   const test = () =>
     run(async () => {
@@ -167,6 +167,6 @@ export function usePush(authed: boolean) {
         throw e
       }
     })
-  return { state, busy, error, turnOn, turnOff, test, renew }
+  return { state, silent, busy, error, turnOn, turnOff, test, renew }
 }
 export type Push = ReturnType<typeof usePush>
