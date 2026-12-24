@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, baht, errorText, type Order } from './api'
+import { api, baht, clock, errorText, type Order } from './api'
 import { Lines } from './ui'
 
 const ENDED: Partial<Record<Order['status'], string>> = {
@@ -69,6 +69,7 @@ export function History({ changed }: { changed: string }) {
           </summary>
           <p className="soft">
             คิว {o.order_no} {o.payment_method === 'cash' ? 'จ่ายที่ร้าน' : 'โอนพร้อมเพย์'}
+            {o.pickup_at && ` นัดรับ ${clock(o.pickup_at)} น.`}
           </p>
           <Lines items={o.items} />
           {o.note && <p className="note">{o.note}</p>}

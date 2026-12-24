@@ -4,7 +4,8 @@ import { DurableObject } from 'cloudflare:workers'
 import { loadConfig, type Env } from './config'
 import { DomainError } from './domain'
 import { backoffMs, isReachable, isRetryable, push } from './line'
-import { Store, type Notification } from './store'
+import { send, type PushKeys } from './push'
+import { Store, type Notification, type Ring } from './store'
 
 const MAX_ATTEMPTS = 5
 const PUSHES_PER_ALARM = 20 // two requests each, and the free plan allows 50 per run; the rest go in the next one
@@ -16,8 +17,10 @@ export type ShopMethod =
   | 'menuForCustomers' | 'menuForShop' | 'setAvailable' | 'createMenuItem' | 'updateMenuItem' | 'setDeleted' | 'reorderMenu' | 'setPhoto' | 'photo'
   | 'backupStart' | 'backupPhoto' | 'backupOrders' | 'backupEnd' | 'backupAt' | 'restoreStart' | 'restoreLine'
   | 'firstWebhookEvent' | 'takeGuess' | 'refundGuess'
+  | 'promptPayId' | 'login' | 'sessionEpoch' | 'updateAccess'
+  | 'pushKeys' | 'keepPushKeys' | 'pushDevices' | 'addPushDevice' | 'renewPushDevice' | 'pushDeviceGone' | 'removePushDevice'
 // These change what the kitchen board shows.
-const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings', 'restoreStart', 'restoreLine']
+const CHANGES_BOARD: ShopMethod[] = ['createOrder', 'transition', 'markSeen', 'claimPaid', 'denyPaid', 'updateSettings', 'updateAccess', 'restoreStart', 'restoreLine']
 
 export type Result = { ok: unknown } | { refused: { status: number; code: string; message: string } }
 
@@ -27,7 +30,7 @@ export class Shop extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-    this.store = new Store(ctx.storage, () => this.clock())
+    this.store = new Store(ctx.storage, () => this.clock(), () => loadConfig(env).promptPayId)
     this.store.migrate()
     // Answered without waking the object, which keeps an idle kitchen screen free.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
@@ -79,13 +82,32 @@ export class Shop extends DurableObject<Env> {
 
   async alarm() {
     const cfg = loadConfig(this.env)
-    for (const id of this.store.staleOrders()) this.store.transition(id, 'EXPIRED', { kind: 'system' })
+    const stale = this.store.staleOrders()
+    for (const id of stale) this.store.transition(id, 'EXPIRED', { kind: 'system' })
     const missed = this.store.alertUnseen(cfg.alertAfterMs, cfg.alertOwners)
     if (missed) console.warn(`${missed} orders not acknowledged by the shop, owner alerted`)
 
-    await Promise.all(this.store.takeNotifications(PUSHES_PER_ALARM).map((n) => this.deliver(n, cfg.accessToken)))
-    this.tellScreens() // expired orders, and whether a LINE message arrived
+    const messages = this.store.takeNotifications(PUSHES_PER_ALARM)
+    const rings = this.store.takeRings()
+    const keys = this.store.pushKeys()
+    await Promise.all([
+      ...messages.map((n) => this.deliver(n, cfg.accessToken)),
+      ...rings.map((r) => this.ring(r, keys)),
+    ])
+    if (stale.length > 0 || messages.length > 0) this.tellScreens() // expired orders, and whether a LINE message arrived
     await this.schedule()
+  }
+
+  /** When it fails, the next ring is the next try. */
+  private async ring(ring: Ring, keys: PushKeys | null) {
+    const { device, message } = ring
+    try {
+      if (!keys) return
+      if (await send(device, keys, message)) this.store.startsTold(ring)
+      else this.store.pushDeviceGone(device.endpoint)
+    } catch (e) {
+      console.warn('notifying a device failed', new URL(device.endpoint).hostname, String(e))
+    }
   }
 
   private async deliver(n: Notification, token: string) {

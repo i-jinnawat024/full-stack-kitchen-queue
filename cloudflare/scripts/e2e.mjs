@@ -129,6 +129,18 @@ async function day() {
   }
   for (const to of ['PREPARING', 'READY']) ok(await move(timed.id, to))
 
+  say('for later: the customer chooses a pickup time')
+  const quarter = 15 * 60_000
+  const pickup_at = new Date(Math.ceil((Date.now() + 60 * 60_000) / quarter) * quarter).toISOString()
+  const later = (at, key) => customer('fon')('POST', '/api/orders',
+    { items: [{ menu_item_id: rice, qty: 1 }], pickup_at: at }, { 'Idempotency-Key': key })
+  refused(await later(pickup_at, 'later-off'), 409, 'pickup_unavailable') // until the shop switches it on
+  ok(await staff('PATCH', '/api/shop/settings', { pickup_on: true }))
+  refused(await later(new Date(Math.floor(Date.now() / quarter) * quarter).toISOString(), 'later-too-soon'), 409, 'pickup_unavailable')
+  const booked = ok(await later(pickup_at, 'later-fine'))
+  assert.equal(booked.pickup_at, pickup_at)
+  for (const to of ['PREPARING', 'READY', 'PICKED_UP']) ok(await move(booked.id, to))
+
   say('backup, its report, and putting it back')
   const { text: file } = await owner('GET', '/api/shop/backup')
   assert.equal(report(file).all.measured, 1)
@@ -138,12 +150,22 @@ async function day() {
   ok(await owner('POST', '/api/shop/restore', { version, at, replace: true }))
   for (const l of lines) ok(await owner('POST', '/api/shop/restore/line', l))
   const again = (await owner('GET', '/api/shop/backup')).text.trimEnd().split('\n')
-  // Restoring marks old orders as told to the owner, so that no late message goes out.
+  // Restoring marks old orders as told to the owner and to the shop's devices, so that no late message goes out.
   const orders = (list) => list.map((l) => JSON.parse(l)).flatMap((l) => l.orders && l.kind === 'orders' ? l.orders : [])
-    .map((o) => ({ ...o, order: { ...o.order, shop_alerted_at: 0 } }))
-  assert.equal(orders(lines).length, 15)
+    .map((o) => ({ ...o, order: { ...o.order, shop_alerted_at: 0, ring_at: null } }))
+  assert.equal(orders(lines).length, 16)
   assert.deepEqual(orders(again), orders(lines))
   ok(await order('eve')) // and the shop is open again
+
+  say('the owner changes the PINs and the PromptPay number without a deploy')
+  const qr = async () => ok(await order(`qr${n}`, 'promptpay')).pay_qr
+  assert.match(await qr(), /0066812345678/)
+  refused(await owner('PATCH', '/api/shop/access', { owner_pin: 'wrong', promptpay_id: '0899999999' }), 403, 'wrong_pin')
+  ok(await owner('PATCH', '/api/shop/access', { owner_pin: '123456', promptpay_id: '0899999999' }))
+  assert.match(await qr(), /0066899999999/)
+  ok(await owner('PATCH', '/api/shop/access', { owner_pin: '123456', new_shop_pin: 'staff-pin-2', new_owner_pin: 'owner-pin-2' }))
+  assert.equal((await staff('GET', '/api/shop/orders')).status, 401, 'the old PIN is out')
+  for (const pin of ['staff-pin-2', 'owner-pin-2']) ok(await (await login(pin))('GET', '/api/shop/orders'))
 }
 
 const LIMIT_S = 90 // a good run takes a few seconds

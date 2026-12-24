@@ -3,12 +3,16 @@
 // JavaScript at a time, so nothing can slip in between the statements of one
 // method: 50 customers racing for the last 10 plates simply take turns.
 // tx() adds "all or nothing" when a rule refuses half way through.
+import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { sameSecret } from './auth'
 import {
-  ACTIVE, addDays, canTransition, checkCart, checkOptions, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING,
-  normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut,
-  tooLateToClaim, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours,
+  ACTIVE, addDays, canTransition, checkCart, checkNewPin, checkOptions, checkPickup, claimed, customerMayCancel, customerName, dateOf, hourSql, invalid, invalidTransition, MAX_UNPAID, MAX_WAITING, MINUTE,
+  newOrderPush, noPromptPay, normalizeMenu, notEmpty, notFound, moneyNotFound, notificationFor, outOfHours, paused, periodOf, pickupUntil, priceChanged, READY_DELAY_MS, releasesStock, restoring, soldOut, startPush,
+  loggedOut, tooLateToClaim, tooManyDevices, tooManyUnpaid, tooManyWaiting, unseenAlert, withinHours, wrongPin,
   type Actor, type CartLine, type MenuInput, type PaymentMethod, type Period, type Range, type Settings, type Status,
 } from './domain'
+import { promptPayPayload } from './promptpay'
+import type { Device, PushKeys, PushMessage } from './push'
 import { FORGOTTEN_MS, LOOK_BACK, readyWindow, type Finished } from './ready-time'
 
 // Append only: each entry runs once per database, in order. Never edit one that has been deployed.
@@ -123,6 +127,33 @@ const MIGRATIONS = [
   ALTER TABLE orders ADD COLUMN ready_at INTEGER;    -- when the kitchen finished it
   CREATE INDEX orders_ready ON orders (ready_at) WHERE ready_at IS NOT NULL;
   `,
+  `
+  ALTER TABLE orders ADD COLUMN pickup_at INTEGER; -- the time the customer chose; NULL = as soon as possible
+  -- When the shop's devices are next notified about it: until someone reacts, and when a later pickup must be started.
+  ALTER TABLE orders ADD COLUMN ring_at INTEGER;
+  ALTER TABLE orders ADD COLUMN rings INTEGER NOT NULL DEFAULT 0; -- times notified that it is new
+  CREATE INDEX orders_ring ON orders (ring_at) WHERE ring_at IS NOT NULL;
+  -- Off at first: a kitchen board opened before this version shows no pickup times, so those are reloaded before it is switched on.
+  ALTER TABLE shop_settings ADD COLUMN pickup_on INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE shop_settings ADD COLUMN pickup_lead INTEGER NOT NULL DEFAULT 20;
+  -- What the owner set on the shop's page. NULL: the value it was deployed with counts.
+  ALTER TABLE shop_settings ADD COLUMN promptpay_id TEXT; -- '' = switched off
+  ALTER TABLE shop_settings ADD COLUMN shop_pin TEXT;     -- salted hashes
+  ALTER TABLE shop_settings ADD COLUMN owner_pin TEXT;
+  ALTER TABLE shop_settings ADD COLUMN owner_pin_over TEXT;  -- the deployed PIN it replaced: deploying another one takes over again
+  ALTER TABLE shop_settings ADD COLUMN session_epoch TEXT NOT NULL DEFAULT ''; -- part of the login keys, new with every PIN
+  ALTER TABLE shop_settings ADD COLUMN push_public TEXT;
+  ALTER TABLE shop_settings ADD COLUMN push_private TEXT;
+  CREATE TABLE push_devices (
+    endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, origin TEXT NOT NULL, added_at INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0 -- the push service says this address no longer works; kept to tell the device
+  ) WITHOUT ROWID;
+  -- "Time to start" on its way to a device: said once, so it is tried again until it is delivered.
+  CREATE TABLE start_rings (
+    endpoint TEXT NOT NULL, order_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+    PRIMARY KEY (endpoint, order_id)
+  ) WITHOUT ROWID;
+  `,
 ]
 
 export interface OrderRow {
@@ -140,6 +171,7 @@ export interface OrderRow {
   claimed_at: number | null
   denied_at: number | null
   seen_at: number | null
+  pickup_at: number | null // chosen by the customer; null = as soon as possible
   created_at: number
   updated_at: number
   ready_notice: 'PENDING' | 'SENT' | 'FAILED' | null // the LINE message that the food is ready
@@ -151,7 +183,7 @@ export interface OrderItem {
   qty: number
   options: string[]
 }
-export type Order = OrderRow & { items: OrderItem[] }
+export type Order = OrderRow & { items: OrderItem[]; pay_qr?: string } // pay_qr: only while it waits for the transfer
 export const HISTORY_PAGE = 20
 const BACKUP_PAGE = 200 // orders per line of a backup
 type Row = Record<string, SqlStorageValue>
@@ -162,7 +194,18 @@ type BackupLine =
   | { kind: 'menu'; menu_items: Row[]; menu_daily_sales: Row[]; daily_counters: Row[] }
   | { kind: 'orders'; orders: { order: Row; items: Row[]; events: Row[] }[] }
   | { kind: 'end'; orders: number; settings: Settings }
+export const MAX_DEVICES = 5 // each one costs a request per notification, and the free plan allows 50 at a time
+/** Until the next notification about an order nobody has reacted to, or null to stop: after about 25 minutes. */
+const nextRing = (rings: number) => (rings < 10 ? 30_000 : rings < 20 ? 2 * MINUTE : null)
+const START_TRIES = 6
+const START_AGAIN_MS = 30_000
+const RINGING = `seen_at IS NULL AND status IN ('PENDING_PAYMENT', 'CONFIRMED')`
 const REVIVE_MS = 24 * 3_600_000 // how long the shop can bring back an expired order
+export interface Ring {
+  device: Device
+  message: PushMessage
+  starts: string[] // orders it says to start on
+}
 export type MyOrder = Order & { ahead: number } // orders in front of it
 
 export interface MenuItem {
@@ -187,6 +230,7 @@ export interface CreateInput {
   note: string
   payment: PaymentMethod
   payWithinMs: number
+  pickupAt?: number // when the customer wants to collect it; absent = as soon as possible
   expectedTotal?: number // satang the customer saw; refused if it differs
 }
 
@@ -213,22 +257,40 @@ export interface Notification {
 }
 
 const ORDER_COLUMNS = `id, order_no, line_user_id, customer_name, status, total_satang, note, idempotency_key, payment_method,
-  pay_by, paid_at, claimed_at, denied_at, seen_at, created_at, updated_at,
+  pay_by, paid_at, claimed_at, denied_at, seen_at, pickup_at, created_at, updated_at,
   (SELECT n.status FROM notifications n WHERE n.order_id = orders.id AND n.about = 'READY'
    ORDER BY n.created_at DESC LIMIT 1) AS ready_notice`
 // Money the shop has: cash changes hands with the food, a transfer when the shop has seen it.
 // A cancelled order is not income, even if it was paid: the shop gives that back.
 const EARNED = `(status = 'PICKED_UP' OR (paid_at IS NOT NULL AND status IN ('PREPARING', 'READY')))`
 const line = (l: BackupLine) => `${JSON.stringify(l)}\n`
+
+const hashPin = (pin: string, salt = randomBytes(16).toString('hex')) => `${salt}:${pbkdf2Sync(pin, salt, 20_000, 32, 'sha256').toString('hex')}`
+const isPin = (pin: string, stored: string) => sameSecret(hashPin(pin, stored.split(':')[0]), stored)
+const markOf = (pin: string) => createHash('sha256').update(`deployed:${pin}`).digest('hex')
+/** The values the shop was deployed with. They count until the owner sets others on the shop's page. */
+export interface DeployedPins {
+  shop: string
+  owner: string
+}
+export interface AccessInput {
+  ownerPin: string // the one in use now
+  newShopPin?: string
+  newOwnerPin?: string
+  promptPayId?: string // '' switches transfers off
+}
+
 const marks = (list: unknown[]) => list.map(() => '?').join(',')
 
 export class Store {
   private readonly storage: DurableObjectStorage
   private readonly now: () => number
+  private readonly deployedPromptPay: () => string
 
-  constructor(storage: DurableObjectStorage, now: () => number) {
+  constructor(storage: DurableObjectStorage, now: () => number, deployedPromptPay: () => string) {
     this.storage = storage
     this.now = now
+    this.deployedPromptPay = deployedPromptPay
   }
 
   private rows<T>(sql: string, ...args: SqlStorageValue[]): T[] {
@@ -273,6 +335,9 @@ export class Store {
     if (!withinHours(settings, now)) throw outOfHours(settings)
 
     const promptPay = input.payment === 'promptpay'
+    if (promptPay && !this.promptPayId()) throw noPromptPay()
+    const pickup = input.pickupAt ?? null
+    if (pickup !== null) checkPickup(settings, pickup, now)
     if (promptPay && !(input.payWithinMs > 0)) throw new Error('PromptPay order without a payment deadline')
     const [{ n }] = this.rows<{ n: number }>(
       'SELECT COUNT(*) AS n FROM orders WHERE line_user_id = ? AND status = ?',
@@ -313,10 +378,11 @@ export class Store {
     const status: Status = promptPay ? 'PENDING_PAYMENT' : 'CONFIRMED'
     this.run(
       `INSERT INTO orders (id, order_no, sale_date, line_user_id, customer_name, status, total_satang, note, idempotency_key,
-                           payment_method, pay_by, queue_ahead, ready_from, ready_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                           payment_method, pay_by, pickup_at, ring_at, queue_ahead, ready_from, ready_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, String(last_no).padStart(3, '0'), date, input.userId, customerName(input.userName ?? ''), status, total, input.note, input.key,
-      input.payment, promptPay ? now + input.payWithinMs : null, ...(promptPay ? [null, null, null] : this.estimate()), now, now)
+      input.payment, promptPay ? now + input.payWithinMs : null, pickup, now,
+      ...(promptPay || pickup !== null ? [null, null, null] : this.estimate()), now, now)
     items.forEach((it, i) =>
       this.run(
         `INSERT INTO order_items (order_id, line_no, menu_item_id, name, price_satang, qty, options)
@@ -348,11 +414,12 @@ export class Store {
       if (revived && o.created_at < now - REVIVE_MS) throw invalidTransition()
       const paid = (o.status === 'PENDING_PAYMENT' || revived) && to === 'PREPARING' // the shop saw the money
       const seen = actor.kind === 'shop' // a shop that acts on an order has clearly seen it
+      const start = o.pickup_at === null ? 0 : o.pickup_at - this.settings().pickup_lead * MINUTE
       this.run(
-        `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL,
+        `UPDATE orders SET status = ?, updated_at = ?, pay_by = NULL, ring_at = ?,
            paid_at = COALESCE(paid_at, ?), seen_at = COALESCE(seen_at, ?) WHERE id = ?`,
-        to, now, paid ? now : null, seen ? now : null, id)
-      if (paid) this.run('UPDATE orders SET queue_ahead = ?, ready_from = ?, ready_by = ? WHERE id = ?', ...this.estimate(id), id)
+        to, now, to === 'PREPARING' && start > now ? start : null, paid ? now : null, seen ? now : null, id)
+      if (paid && o.pickup_at === null) this.run('UPDATE orders SET queue_ahead = ?, ready_from = ?, ready_by = ? WHERE id = ?', ...this.estimate(id), id)
       if (to === 'READY' || o.status === 'READY' && to === 'PREPARING') { // done, or "done" taken back
         this.run('UPDATE orders SET ready_at = ? WHERE id = ?', to === 'READY' ? now : null, id)
       }
@@ -383,8 +450,8 @@ export class Store {
     if (o.line_user_id !== userId) throw notFound()
     if (o.claimed_at !== null || o.paid_at !== null) return o // tapped twice, or the shop was faster
     if (o.status !== 'PENDING_PAYMENT') throw tooLateToClaim()
-    this.run('UPDATE orders SET claimed_at = ?, updated_at = ?, pay_by = NULL, seen_at = NULL, shop_alerted_at = NULL WHERE id = ?',
-      this.now(), this.now(), id)
+    this.run('UPDATE orders SET claimed_at = ?, updated_at = ?, pay_by = NULL, seen_at = NULL, shop_alerted_at = NULL, ring_at = ?, rings = 0 WHERE id = ?',
+      this.now(), this.now(), this.now(), id)
     return this.getOrder(id)
   }
   /** The shop finds no such money. The customer hears so and gets the full time again, to pay or to send the slip. */
@@ -393,7 +460,7 @@ export class Store {
       const o = this.getOrder(id)
       if (o.status !== 'PENDING_PAYMENT' || o.claimed_at === null) throw invalidTransition()
       const now = this.now()
-      this.run('UPDATE orders SET claimed_at = NULL, denied_at = ?, updated_at = ?, seen_at = ?, pay_by = ? WHERE id = ?',
+      this.run('UPDATE orders SET claimed_at = NULL, denied_at = ?, updated_at = ?, seen_at = ?, pay_by = ?, ring_at = NULL WHERE id = ?',
         now, now, now, now + payWithinMs, id)
       this.notify(o.line_user_id, moneyNotFound(o.order_no, Math.round(payWithinMs / 60_000)), { id, about: 'DENIED' })
     })
@@ -406,7 +473,7 @@ export class Store {
 
   /** The shop acknowledged an order. Repeating it keeps the first time. */
   markSeen(id: string): Order {
-    this.run('UPDATE orders SET seen_at = ? WHERE id = ? AND seen_at IS NULL', this.now(), id)
+    this.run('UPDATE orders SET seen_at = ?, ring_at = NULL WHERE id = ? AND seen_at IS NULL', this.now(), id)
     return this.getOrder(id)
   }
 
@@ -415,9 +482,15 @@ export class Store {
     if (!o) throw notFound()
     return o
   }
+  /** The customer's latest orders, and every one that is still open. */
   ordersOf(userId: string): MyOrder[] {
-    return this.orders('WHERE line_user_id = ? ORDER BY created_at DESC, order_no DESC LIMIT 10', userId)
-      .map((o) => ({ ...o, ahead: ['CONFIRMED', 'PREPARING'].includes(o.status) ? this.queue(o.created_at) : 0 }))
+    const soon = this.now() + this.settings().pickup_lead * MINUTE
+    const inQueue = (o: Order) => ['CONFIRMED', 'PREPARING'].includes(o.status) && (o.pickup_at === null || o.pickup_at <= soon)
+    return this.orders(
+      `WHERE line_user_id = ? AND (status IN (${marks(ACTIVE)}) OR id IN (
+         SELECT id FROM orders WHERE line_user_id = ? ORDER BY created_at DESC, order_no DESC LIMIT 10))
+       ORDER BY created_at DESC, order_no DESC`, userId, ...ACTIVE, userId,
+    ).map((o) => ({ ...o, ahead: inQueue(o) ? this.queue(o.created_at) : 0 }))
   }
   /** The customer's orders that are over, newest first, a page at a time: those older than the order `before`. */
   historyOf(userId: string, before?: string): { orders: Order[]; more: boolean } {
@@ -428,10 +501,13 @@ export class Store {
       userId, ...(before ? [before, userId] : []), HISTORY_PAGE + 1)
     return { orders: orders.slice(0, HISTORY_PAGE), more: orders.length > HISTORY_PAGE }
   }
+  /** Leaves out orders for a later pickup that the kitchen does not start on yet. */
+  private readonly due = '(pickup_at IS NULL OR pickup_at <= ?)'
+  private dueBy = () => this.now() + this.settings().pickup_lead * MINUTE
   /** Orders the kitchen still has to finish, or only those placed before a moment. */
   private queue(before = Number.MAX_SAFE_INTEGER): number {
     return this.rows<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ?`, before)[0].n
+      `SELECT COUNT(*) AS n FROM orders WHERE status IN ('CONFIRMED', 'PREPARING') AND created_at < ? AND ${this.due}`, before, this.dueBy())[0].n
   }
   /** For an order that joins the kitchen's queue now: orders in front of it, and the window it should be ready in. */
   private estimate(id = ''): [ahead: number | null, from: number | null, by: number | null] {
@@ -440,7 +516,7 @@ export class Store {
       // All that joined before it. queue() goes by when they were placed, and so misses some when money is confirmed out of turn.
       const [{ n }] = this.rows<{ n: number }>(
         `SELECT COUNT(*) AS n FROM orders
-         WHERE status IN ('CONFIRMED', 'PREPARING') AND COALESCE(paid_at, created_at) > ? AND id <> ?`, now - FORGOTTEN_MS, id)
+         WHERE status IN ('CONFIRMED', 'PREPARING') AND COALESCE(paid_at, created_at) > ? AND id <> ? AND ${this.due}`, now - FORGOTTEN_MS, id, this.dueBy())
       const finished = this.rows<Finished>(
         `SELECT COALESCE(paid_at, created_at) AS joined, ready_at AS ready, queue_ahead AS ahead FROM orders
          WHERE ready_at IS NOT NULL AND queue_ahead IS NOT NULL AND ready_at - COALESCE(paid_at, created_at) < ?
@@ -458,11 +534,13 @@ export class Store {
   }
 
   private orders(where: string, ...args: SqlStorageValue[]): Order[] {
+    const account = this.promptPayId()
     return this.rows<OrderRow>(`SELECT ${ORDER_COLUMNS} FROM orders ${where}`, ...args).map((o) => ({
       ...o,
       items: this.rows<Omit<OrderItem, 'options'> & { options: string }>(
         `SELECT menu_item_id, name, price_satang, qty, options FROM order_items WHERE order_id = ? ORDER BY line_no`, o.id,
       ).map((it) => ({ ...it, options: JSON.parse(it.options) as string[] })),
+      ...(o.status === 'PENDING_PAYMENT' && account && { pay_qr: promptPayPayload(account, o.total_satang) }),
     }))
   }
 
@@ -513,24 +591,193 @@ export class Store {
   // ---- settings ----
 
   settings(): Settings {
-    const [s] = this.rows<Omit<Settings, 'accepting_orders'> & { accepting_orders: number }>(
-      'SELECT accepting_orders, open_minute, close_minute FROM shop_settings')
-    return { ...s, accepting_orders: s.accepting_orders === 1 }
+    const [s] = this.rows<Omit<Settings, 'accepting_orders' | 'pickup_on'> & { accepting_orders: number; pickup_on: number }>(
+      'SELECT accepting_orders, open_minute, close_minute, pickup_on, pickup_lead FROM shop_settings')
+    return { ...s, accepting_orders: s.accepting_orders === 1, pickup_on: s.pickup_on === 1 }
   }
 
   updateSettings(patch: Partial<Settings>): Settings {
     if (this.restoringFrom() !== null) throw restoring()
-    const s = { ...this.settings(), ...patch }
+    const old = this.settings()
+    const s = { ...old, ...patch }
     if ([s.open_minute, s.close_minute].some((m) => m < 0 || m >= 24 * 60)) throw invalid('เวลาเปิดปิดไม่ถูกต้อง')
-    this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?',
-      Number(s.accepting_orders), s.open_minute, s.close_minute)
+    if (s.pickup_lead < 5 || s.pickup_lead > 180) throw invalid('เวลาเตรียมอาหารต้องอยู่ระหว่าง 5-180 นาที')
+    this.run('UPDATE shop_settings SET accepting_orders = ?, open_minute = ?, close_minute = ?, pickup_on = ?, pickup_lead = ?',
+      Number(s.accepting_orders), s.open_minute, s.close_minute, Number(s.pickup_on), s.pickup_lead)
+    if (s.pickup_lead !== old.pickup_lead) this.moveStarts(s.pickup_lead * MINUTE)
     return s
   }
 
+  /** The kitchen needs more or less time now, so accepted orders for later are started at another moment. */
+  private moveStarts(lead: number) {
+    const now = this.now()
+    // One that should have been started by now rings at once, unless it already has.
+    this.run(
+      `UPDATE orders SET ring_at = CASE WHEN pickup_at - ? > ? THEN pickup_at - ? WHEN ring_at IS NOT NULL THEN ? END
+       WHERE status = 'PREPARING' AND pickup_at IS NOT NULL`, lead, now, lead, now)
+    this.run('DELETE FROM start_rings WHERE order_id IN (SELECT id FROM orders WHERE ring_at IS NOT NULL)') // told again then
+  }
+
   /** What a customer needs to know before ordering. */
-  shopStatus(): Settings & { open: boolean; queue: number } {
+  shopStatus(): Settings & { open: boolean; queue: number; pickup_until: number | null; payment_methods: PaymentMethod[] } {
     const s = this.settings()
-    return { ...s, open: s.accepting_orders && withinHours(s, this.now()), queue: this.queue() }
+    return {
+      ...s, open: s.accepting_orders && withinHours(s, this.now()), queue: this.queue(),
+      pickup_until: pickupUntil(s, this.now()),
+      payment_methods: this.promptPayId() ? ['cash', 'promptpay'] : ['cash'],
+    }
+  }
+
+  // ---- PINs and PromptPay ----
+  // Not in a backup: putting an old one back must not bring back an old PIN, or send money to an old account.
+
+  private setting(column: 'promptpay_id' | 'shop_pin' | 'owner_pin' | 'owner_pin_over' | 'session_epoch' | 'push_public' | 'push_private'): string | null {
+    return this.rows<{ v: string | null }>(`SELECT ${column} AS v FROM shop_settings`)[0].v
+  }
+  /** Where transfers go; '' when the shop takes none. */
+  promptPayId(): string {
+    return this.setting('promptpay_id') ?? this.deployedPromptPay()
+  }
+  sessionEpoch(): string {
+    return this.setting('session_epoch')!
+  }
+  /**
+   * Whose PIN it is, or null for nobody's. One that is both, which only a deploy can cause, is
+   * the staff's: they all know it, so it must not open what only the owner may do.
+   */
+  pinRole(pin: string, deployed: DeployedPins): 'owner' | 'shop' | null {
+    if (this.isShopPin(pin, deployed)) return 'shop'
+    return this.isOwnerPin(pin, deployed) ? 'owner' : null
+  }
+  /** Whose PIN it is and what its login is made of, in one go: a PIN changed in between must not leave the old one logged in. */
+  login(pin: string, deployed: DeployedPins): { role: 'owner' | 'shop'; epoch: string } | null {
+    const role = this.pinRole(pin, deployed)
+    return role && { role, epoch: this.sessionEpoch() }
+  }
+  private isShopPin(pin: string, deployed: DeployedPins): boolean {
+    const shop = this.setting('shop_pin')
+    return shop !== null ? isPin(pin, shop) : sameSecret(pin, deployed.shop)
+  }
+  private isOwnerPin(pin: string, deployed: DeployedPins): boolean {
+    const owner = this.setting('owner_pin')
+    // Someone who forgot the owner's PIN deploys a new one, and that counts from then on.
+    const kept = owner !== null && this.setting('owner_pin_over') === markOf(deployed.owner)
+    return kept ? isPin(pin, owner) : sameSecret(pin, deployed.owner)
+  }
+  /**
+   * Changes PINs and the PromptPay number, for someone who knows the owner's PIN: being logged in is not
+   * enough, because a tablet stays logged in all day. A new PIN logs every screen out.
+   */
+  updateAccess(input: AccessInput, deployed: DeployedPins): { newEpoch: string | null } {
+    if (this.pinRole(input.ownerPin, deployed) !== 'owner') throw wrongPin()
+    const { newShopPin, newOwnerPin, promptPayId } = input
+    return this.tx(() => {
+      if (promptPayId !== undefined) {
+        const id = promptPayId.replace(/[- ]/g, '')
+        try {
+          if (id) promptPayPayload(id, 100)
+        } catch {
+          throw invalid('พร้อมเพย์ต้องเป็นเบอร์มือถือ 10 หลัก เลขบัตรหรือเลขผู้เสียภาษี 13 หลัก หรือ e-wallet 15 หลัก')
+        }
+        this.run('UPDATE shop_settings SET promptpay_id = ?', id)
+      }
+      if (newOwnerPin === undefined && newShopPin === undefined) return { newEpoch: null }
+      if (newOwnerPin !== undefined) {
+        checkNewPin(newOwnerPin)
+        this.run('UPDATE shop_settings SET owner_pin = ?, owner_pin_over = ?', hashPin(newOwnerPin), markOf(deployed.owner))
+      }
+      if (newShopPin !== undefined) {
+        checkNewPin(newShopPin)
+        this.run('UPDATE shop_settings SET shop_pin = ?', hashPin(newShopPin))
+      }
+      // The PIN says who it is, so it cannot belong to both.
+      const same = (newShopPin !== undefined && this.isOwnerPin(newShopPin, deployed)) ||
+        (newOwnerPin !== undefined && this.isShopPin(newOwnerPin, deployed))
+      if (same) throw invalid('PIN พนักงานกับ PIN เจ้าของต้องไม่เหมือนกัน')
+      const newEpoch = randomBytes(16).toString('hex')
+      this.run('UPDATE shop_settings SET session_epoch = ?', newEpoch)
+      this.run('DELETE FROM push_devices') // they come back when someone logs in there again
+      return { newEpoch }
+    })
+  }
+
+  // ---- notifications on the shop's devices ----
+
+  pushKeys(): PushKeys | null {
+    const [publicKey, privateKey] = [this.setting('push_public'), this.setting('push_private')]
+    return publicKey && privateKey ? { publicKey, privateKey } : null
+  }
+  /** Keeps the first pair it is ever given: every device has subscribed with that one. */
+  keepPushKeys(k: PushKeys): PushKeys {
+    this.run('UPDATE shop_settings SET push_public = ?, push_private = ? WHERE push_public IS NULL', k.publicKey, k.privateKey)
+    return this.pushKeys()!
+  }
+  pushDevices(): Device[] {
+    return this.rows('SELECT endpoint, p256dh, auth, origin FROM push_devices WHERE gone = 0')
+  }
+  /** A device that comes back by itself takes no other one's place: with one too many they would push each other out all day. */
+  addPushDevice(d: Device, onlyIfRoom = false, epoch = this.sessionEpoch()) {
+    if (epoch !== this.sessionEpoch()) throw loggedOut() // by a new PIN, while this was on its way
+    if (onlyIfRoom && this.pushDevices().filter((x) => x.endpoint !== d.endpoint).length >= MAX_DEVICES) throw tooManyDevices()
+    this.run('INSERT OR REPLACE INTO push_devices (endpoint, p256dh, auth, origin, added_at) VALUES (?, ?, ?, ?, ?)',
+      d.endpoint, d.p256dh, d.auth, d.origin, this.now())
+    // The latest ones stay. A device in use reports itself each time its page opens.
+    this.run('DELETE FROM push_devices WHERE gone = 0 AND endpoint NOT IN (SELECT endpoint FROM push_devices WHERE gone = 0 ORDER BY added_at DESC, endpoint = ? DESC LIMIT ?)',
+      d.endpoint, MAX_DEVICES)
+  }
+  /** Whether the shop still notifies this device; 'gone' when it needs a new address for that. Asking keeps it among the latest. */
+  renewPushDevice(endpoint: string): 'known' | 'unknown' | 'gone' {
+    const [d] = this.rows<{ gone: number }>('UPDATE push_devices SET added_at = ? WHERE endpoint = ? RETURNING gone', this.now(), endpoint)
+    return !d ? 'unknown' : d.gone ? 'gone' : 'known'
+  }
+  pushDeviceGone(endpoint: string) {
+    this.run('UPDATE push_devices SET gone = 1 WHERE endpoint = ?', endpoint)
+  }
+  removePushDevice(endpoint: string) {
+    this.run('DELETE FROM push_devices WHERE endpoint = ?', endpoint)
+  }
+  /** What to tell which device now. An order nobody reacts to is told again and again. */
+  takeRings(): Ring[] {
+    return this.tx(() => {
+      const now = this.now()
+      const devices = this.pushDevices()
+      const out: Ring[] = []
+      if (devices.length > 0) {
+        // All of them together, so that several orders do not each ring in their own rhythm.
+        const [{ n }] = this.rows<{ n: number }>(`SELECT COUNT(*) AS n FROM orders WHERE ${RINGING} AND ring_at <= ?`, now)
+        if (n > 0) {
+          const fresh = this.orders(`WHERE ${RINGING} AND ring_at IS NOT NULL ORDER BY created_at, order_no`)
+          const message = newOrderPush(fresh)
+          out.push(...devices.map((device) => ({ device, message, starts: [] })))
+          for (const { id } of fresh) {
+            const [{ rings }] = this.rows<{ rings: number }>('UPDATE orders SET rings = rings + 1 WHERE id = ? RETURNING rings', id)
+            const wait = nextRing(rings)
+            this.run('UPDATE orders SET ring_at = ? WHERE id = ?', wait && now + wait, id)
+          }
+        }
+        this.run(
+          `INSERT OR REPLACE INTO start_rings (endpoint, order_id, next_at)
+           SELECT d.endpoint, o.id, ? FROM orders o, push_devices d WHERE o.status = 'PREPARING' AND o.ring_at <= ? AND d.gone = 0`, now, now)
+        this.run('UPDATE orders SET ring_at = NULL WHERE ring_at <= ?', now)
+      }
+      // Whatever is due here is counted or dropped: a row left as it was would wake the shop without end.
+      this.run(
+        `DELETE FROM start_rings WHERE attempts >= ? AND next_at <= ? OR endpoint NOT IN (SELECT endpoint FROM push_devices WHERE gone = 0)
+         OR order_id NOT IN (SELECT id FROM orders WHERE status = 'PREPARING' AND pickup_at > ?)`, START_TRIES, now, now)
+      for (const device of devices) {
+        const starts = this.rows<{ order_id: string }>(
+          'UPDATE start_rings SET attempts = attempts + 1, next_at = ? WHERE endpoint = ? AND next_at <= ? RETURNING order_id',
+          now + START_AGAIN_MS, device.endpoint, now).map((r) => r.order_id)
+        if (starts.length > 0) {
+          out.push({ device, message: startPush(this.orders(`WHERE id IN (${marks(starts)}) ORDER BY pickup_at, order_no`, ...starts)), starts })
+        }
+      }
+      return out
+    })
+  }
+  /** It arrived there. */
+  startsTold({ device, starts }: Ring) {
+    for (const id of starts) this.run('DELETE FROM start_rings WHERE endpoint = ? AND order_id = ?', device.endpoint, id)
   }
 
   // ---- menu ----
@@ -709,6 +956,7 @@ export class Store {
             ...o,
             ...(o.status === 'PENDING_PAYMENT' && o.pay_by !== null && Number(o.pay_by) <= now && { status: 'EXPIRED', pay_by: null }),
             shop_alerted_at: o.shop_alerted_at ?? now,
+            ...(o.status !== 'PREPARING' && { ring_at: null }),
           })))
           this.putBack('order_items', l.orders.flatMap((o) => o.items))
           this.putBack('order_events', l.orders.flatMap((o) => o.events))
@@ -797,6 +1045,8 @@ export class Store {
       min(`SELECT MIN(pay_by) AS t FROM orders WHERE status = 'PENDING_PAYMENT'`),
       unseen === null ? null : unseen + alertAfterMs,
       min(`SELECT MIN(next_attempt_at) AS t FROM notifications WHERE status = 'PENDING'`),
+      min('SELECT MIN(ring_at) AS t FROM orders WHERE ring_at IS NOT NULL AND EXISTS (SELECT 1 FROM push_devices WHERE gone = 0)'), // the same devices as takeRings
+      min('SELECT MIN(next_at) AS t FROM start_rings'),
     ].filter((t) => t !== null)
     return due.length ? Math.min(...due) : null
   }
@@ -813,6 +1063,7 @@ export class Store {
     this.run('DELETE FROM webhook_events WHERE received_at < ?', this.now() - 7 * day)
     this.run(`DELETE FROM notifications WHERE status = 'SENT' AND created_at < ?`, this.now() - 30 * day)
     this.run('DELETE FROM pin_fails WHERE at < ?', this.now() - day)
+    this.run('DELETE FROM push_devices WHERE gone = 1 AND added_at < ?', this.now() - 30 * day)
   }
 
   // ---- PIN guesses ----

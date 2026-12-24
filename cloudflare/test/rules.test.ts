@@ -81,7 +81,7 @@ describe('menu input', () => {
 
 describe('opening hours', () => {
   const open = (from: number, to: number, now: number) =>
-    withinHours({ accepting_orders: true, open_minute: from * 60, close_minute: to * 60 }, now)
+    withinHours({ open_minute: from * 60, close_minute: to * 60 }, now)
   it.each([
     ['day shop', 10, 20, [[9, 59, false], [10, 0, true], [19, 59, true], [20, 0, false]]],
     ['closes after midnight', 17, 2, [[16, 59, false], [17, 0, true], [25, 59, true], [26, 0, false]]],

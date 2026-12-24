@@ -16,10 +16,13 @@ export const shopStub = () => env.SHOP.getByName('shop')
 export const inShop = <T>(fn: (s: Store, shop: Shop, state: DurableObjectState) => T | Promise<T>) =>
   runInDurableObject(shopStub(), (shop: Shop, state) => fn(shop.store, shop, state))
 
-/** An empty shop at 11:00, open 10:00-20:00. */
+/** An empty shop at 11:00, open 10:00-20:00, where customers may choose a pickup time. */
 export async function newShop() {
   await reset()
-  await inShop((_, shop) => void (shop.clock = () => at(11)))
+  await inShop((s, shop) => {
+    shop.clock = () => at(11)
+    s.updateSettings({ pickup_on: true })
+  })
 }
 
 export const dish = (s: Store, over: Partial<MenuInput> = {}) =>

@@ -20,6 +20,7 @@ export interface SavedCart {
   lines: CartEntry[]
   note: string
   method: PaymentMethod
+  pickup?: string // see CustomerPage; not in carts from before pickup times
   sent: boolean // may have reached the shop: a try had no clear answer yet
 }
 type Stored = SavedCart & { at: number }

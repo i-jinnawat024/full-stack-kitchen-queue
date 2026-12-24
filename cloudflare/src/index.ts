@@ -6,7 +6,7 @@ import {
 import { loadConfig, PAY_WITHIN_MS, type Config, type Env } from './config'
 import { checkPhoto, DomainError, invalid, isStatus, MAX_PHOTO_BYTES, notFound, PERIODS, type CartLine, type MenuInput, type Settings } from './domain'
 import { chatReply, reply, validSignature, verifyIdToken, type LineEvent, type LineUser } from './line'
-import { promptPayPayload } from './promptpay'
+import { isDevice, newPushKeys, send } from './push'
 import type { Result, ShopMethod } from './shop'
 import type { MyOrder, Order, Store } from './store'
 
@@ -21,6 +21,7 @@ interface Ctx {
   user: string // the customer's LINE user ID, on customer routes
   userName: string
   headers: Headers // sent with the answer
+  epoch: string // part of the login keys: changes when the owner sets a new PIN
 }
 type Handler = (c: Ctx) => Promise<Response>
 
@@ -32,21 +33,22 @@ const fail = (status: number, code: string, message: string) => new DomainError(
 const badJson = () => fail(400, 'bad_json', 'ข้อมูลที่ส่งมาไม่ถูกต้อง')
 
 const iso = (ms: number | null) => (ms === null ? undefined : new Date(ms).toISOString())
-const orderJson = ({ line_user_id: _, idempotency_key: __, ...o }: Omit<Order, 'ready_notice'>) => ({
+const orderJson = ({ line_user_id: _, idempotency_key: __, pay_qr: ___, ...o }: Omit<Order, 'ready_notice'>) => ({
   ...o,
   pay_by: iso(o.pay_by),
   paid_at: iso(o.paid_at),
   claimed_at: iso(o.claimed_at),
   denied_at: iso(o.denied_at),
   seen_at: iso(o.seen_at),
+  pickup_at: iso(o.pickup_at),
   created_at: iso(o.created_at),
   updated_at: iso(o.updated_at),
 })
 /** The customer's own view: with the key of the cart it came from, and the PromptPay QR while it waits for payment. */
-const customerJson = (cfg: Config, { ready_notice: _, ...o }: Omit<MyOrder, 'ahead'> & { ahead?: number }) => ({
+const customerJson = ({ ready_notice: _, ...o }: Omit<MyOrder, 'ahead'> & { ahead?: number }) => ({
   ...orderJson(o),
   idempotency_key: o.idempotency_key,
-  ...(o.status === 'PENDING_PAYMENT' && cfg.promptPayId && { pay_qr: promptPayPayload(cfg.promptPayId, o.total_satang) }),
+  pay_qr: o.pay_qr,
 })
 
 // ---- the shop object ----
@@ -79,6 +81,7 @@ type Check = (v: unknown) => boolean
 const is = {
   string: (v: unknown) => typeof v === 'string',
   int: (v: unknown) => Number.isSafeInteger(v),
+  time: (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(v) && !Number.isNaN(Date.parse(v)),
   bool: (v: unknown) => typeof v === 'boolean',
   strings: (v: unknown) => Array.isArray(v) && v.every(is.string),
   ints: (v: unknown) => Array.isArray(v) && v.every(is.int),
@@ -137,14 +140,16 @@ async function customerOf({ req, cfg }: Ctx): Promise<LineUser | null> {
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000)
-const left = ({ req, cfg }: Ctx, kind: SessionKind) =>
-  sessionLeft(cfg.sessionKeys[kind], kind, cookieOf(req, `${kind}_session`), nowSec())
+const keyOf = ({ cfg, epoch }: Ctx, kind: SessionKind) => cfg.sessionKeys[kind] + (epoch && `:${epoch}`)
+const left = (c: Ctx, kind: SessionKind) =>
+  sessionLeft(keyOf(c, kind), kind, cookieOf(c.req, `${kind}_session`), nowSec())
 const startSession = (c: Ctx, kind: SessionKind) =>
-  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(c.cfg.sessionKeys[kind], kind, nowSec() + SESSION_TTL), SESSION_TTL))
+  c.headers.append('Set-Cookie', sessionCookie(c.req, kind, signSession(keyOf(c, kind), kind, nowSec() + SESSION_TTL), SESSION_TTL))
 const endSession = (c: Ctx, kind: SessionKind) => c.headers.append('Set-Cookie', sessionCookie(c.req, kind, '', 0))
 const isOwner = (c: Ctx) => left(c, 'owner') > 0
 
 const staff = (h: Handler): Handler => async (c) => {
+  if (cookieOf(c.req, 'shop_session')) c.epoch = await shop(c, 'sessionEpoch')
   const secs = left(c, 'shop')
   if (!secs) throw fail(401, 'unauthorized', 'กรุณาใส่ PIN ร้าน')
   // The kitchen screen asks all day. Renew it past half its life: it must
@@ -161,16 +166,33 @@ const owner = (h: Handler): Handler => staff(async (c) => {
   return h(c)
 })
 
+const deployedPins = ({ cfg }: Ctx) => ({ shop: cfg.shopPin, owner: cfg.ownerPin })
+/** Runs something that checks a PIN. A wrong one was one of this address's few guesses. */
+async function guess<T>(c: Ctx, check: () => Promise<T>): Promise<T> {
+  const key = `shop:${clientKey(c.req)}`
+  if (!(await shop(c, 'takeGuess', key))) throw fail(429, 'rate_limited', 'ลองบ่อยเกินไป รอสักครู่')
+  let wrong = false
+  try {
+    return await check()
+  } catch (e) {
+    wrong = e instanceof DomainError && e.code === 'wrong_pin'
+    throw e
+  } finally {
+    if (!wrong) await shop(c, 'refundGuess', key)
+  }
+}
+
 /** One login for everybody: the PIN says who it is. */
 const login: Handler = async (c) => {
-  const key = `shop:${clientKey(c.req)}`
   const { pin } = await input<{ pin: string }>(c.req, { pin: is.string })
-  if (!(await shop(c, 'takeGuess', key))) throw fail(429, 'rate_limited', 'ลองบ่อยเกินไป รอสักครู่')
-  const asOwner = sameSecret(pin ?? '', c.cfg.ownerPin)
-  if (!asOwner && !sameSecret(pin ?? '', c.cfg.shopPin)) throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
-  await shop(c, 'refundGuess', key)
+  const { role, epoch } = await guess(c, async () => {
+    const who = await shop(c, 'login', pin ?? '', deployedPins(c))
+    if (!who) throw fail(401, 'wrong_pin', 'PIN ไม่ถูกต้อง')
+    return who
+  })
+  c.epoch = epoch
   startSession(c, 'shop')
-  if (asOwner) startSession(c, 'owner')
+  if (role === 'owner') startSession(c, 'owner')
   else endSession(c, 'owner') // staff taking over the owner's screen
   return noContent()
 }
@@ -179,8 +201,63 @@ const logout: Handler = async (c) => {
   endSession(c, 'owner')
   return noContent()
 }
-const shopSettings = async (c: Ctx) =>
-  json({ ...(await shop(c, 'shopStatus')), is_owner: isOwner(c), ...(isOwner(c) && { backup_at: iso(await shop(c, 'backupAt')) }) })
+const shopStatus = async (c: Ctx) => {
+  const s = await shop(c, 'shopStatus')
+  return { ...s, pickup_until: iso(s.pickup_until) }
+}
+const shopSettings = async (c: Ctx) => json({
+  ...(await shopStatus(c)), is_owner: isOwner(c),
+  ...(isOwner(c) && { backup_at: iso(await shop(c, 'backupAt')), promptpay_id: await shop(c, 'promptPayId') }),
+})
+
+/** PINs and the PromptPay number, changed without a deploy. */
+const updateAccess: Handler = async (c) => {
+  const b = await input<{ owner_pin: string; new_shop_pin: string; new_owner_pin: string; promptpay_id: string }>(c.req, {
+    owner_pin: is.string, new_shop_pin: is.string, new_owner_pin: is.string, promptpay_id: is.string,
+  })
+  const change = { newShopPin: b.new_shop_pin ?? undefined, newOwnerPin: b.new_owner_pin ?? undefined, promptPayId: b.promptpay_id ?? undefined }
+  if (Object.values(change).every((v) => v === undefined)) throw invalid('nothing to change')
+  const { newEpoch } = await guess(c, () => shop(c, 'updateAccess', { ownerPin: b.owner_pin ?? '', ...change }, deployedPins(c)))
+  const res = await shopSettings(c) // still by the old login
+  if (newEpoch !== null) { // everyone but this screen is logged out
+    c.epoch = newEpoch
+    startSession(c, 'shop')
+    startSession(c, 'owner')
+  }
+  return res
+}
+
+// ---- notifications on the shop's devices ----
+
+const pushKeys = async (c: Ctx) => (await shop(c, 'pushKeys')) ?? shop(c, 'keepPushKeys', await newPushKeys())
+const addDevice: Handler = async (c) => {
+  const b = await input<{ endpoint: string; p256dh: string; auth: string; only_if_room: boolean }>(c.req, {
+    endpoint: is.string, p256dh: is.string, auth: is.string, only_if_room: is.bool,
+  })
+  const device = { endpoint: b.endpoint ?? '', p256dh: b.p256dh ?? '', auth: b.auth ?? '', origin: new URL(c.req.url).origin }
+  if (!isDevice(device)) throw invalid('เบราว์เซอร์นี้รับแจ้งเตือนไม่ได้')
+  await shop(c, 'addPushDevice', device, b.only_if_room ?? false, c.epoch)
+  return noContent()
+}
+const endpointOf = async (c: Ctx) => (await input<{ endpoint: string }>(c.req, { endpoint: is.string })).endpoint ?? ''
+const testDevice: Handler = async (c) => {
+  const endpoint = await endpointOf(c)
+  const device = (await shop(c, 'pushDevices')).find((d) => d.endpoint === endpoint)
+  const failed = fail(502, 'push_failed', 'ส่งแจ้งเตือนไปเครื่องนี้ไม่ได้ ปิดสวิตช์แล้วเปิดใหม่อีกครั้ง')
+  if (!device) throw failed
+  let there = false
+  try {
+    there = await send(device, await pushKeys(c), { kind: 'test', title: 'แจ้งเตือนใช้ได้แล้ว', body: 'ออเดอร์ใหม่จะขึ้นแบบนี้ แม้เปิดแอปอื่นอยู่' })
+  } catch (e) {
+    console.warn('test notification failed', String(e))
+    throw failed
+  }
+  if (!there) {
+    await shop(c, 'pushDeviceGone', endpoint)
+    throw failed
+  }
+  return noContent()
+}
 
 // ---- routes ----
 
@@ -192,21 +269,22 @@ const createOrder: Handler = async (c) => {
     throw fail(400, 'idempotency_key', 'missing or bad Idempotency-Key header')
   }
   const b = await input<{
-    items: Partial<CartLine>[]; note: string; payment_method: string; expected_total_satang: number
+    items: Partial<CartLine>[]; note: string; payment_method: string; expected_total_satang: number; pickup_at: string
   }>(c.req, {
     items: is.objects({ menu_item_id: is.int, qty: is.int, options: is.strings }),
     note: is.string, payment_method: is.string, expected_total_satang: is.int,
+    pickup_at: is.time,
   })
   const payment = b.payment_method || 'cash'
   if (payment !== 'cash' && payment !== 'promptpay') throw invalid('วิธีชำระเงินไม่ถูกต้อง')
-  if (payment === 'promptpay' && !c.cfg.promptPayId) throw invalid('ร้านยังไม่เปิดรับโอนพร้อมเพย์')
 
   const { order, created } = await shop(c, 'createOrder', {
     userId: c.user, userName: c.userName, key, note: b.note ?? '', payment, payWithinMs: PAY_WITHIN_MS,
     lines: (b.items ?? []).map((l) => ({ menu_item_id: l.menu_item_id ?? 0, qty: l.qty ?? 0, options: l.options ?? [] })),
     expectedTotal: b.expected_total_satang ?? undefined,
+    pickupAt: b.pickup_at ? Date.parse(b.pickup_at) : undefined,
   })
-  return json(customerJson(c.cfg, order), created ? 201 : 200)
+  return json(customerJson(order), created ? 201 : 200)
 }
 
 /** The whole shop as one file, a JSON object per line. Sent as it is read, so its size does not matter. */
@@ -288,28 +366,27 @@ const routes: Record<string, Handler> = {
     return new Response(data, { headers: { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff' } })
   },
   'GET /api/status': async (c) => json({
-    ...(await shop(c, 'shopStatus')),
-    payment_methods: c.cfg.promptPayId ? ['cash', 'promptpay'] : ['cash'],
+    ...(await shopStatus(c)),
     pay_within_secs: PAY_WITHIN_MS / 1000,
   }),
   'POST /api/orders': customer(createOrder),
   'GET /api/orders/mine': customer(async (c) =>
-    json({ orders: (await shop(c, 'ordersOf', c.user)).map((o) => customerJson(c.cfg, o)) })),
+    json({ orders: (await shop(c, 'ordersOf', c.user)).map((o) => customerJson(o)) })),
   'GET /api/orders/history': customer(async (c) => {
     const before = new URL(c.req.url).searchParams.get('before') || undefined
     const { orders, more } = await shop(c, 'historyOf', c.user, before)
-    return json({ orders: orders.map((o) => customerJson(c.cfg, o)), more })
+    return json({ orders: orders.map((o) => customerJson(o)), more })
   }),
   'GET /api/orders/{id}': customer(async (c) => {
     const o = await shop(c, 'getOrder', c.id)
     if (o.line_user_id !== c.user) throw notFound() // looks exactly like a missing order
-    return json(customerJson(c.cfg, o))
+    return json(customerJson(o))
   }),
   'POST /api/orders/{id}/cancel': customer(async (c) =>
-    json(customerJson(c.cfg, await shop(c, 'transition', c.id, 'CANCELLED', { kind: 'customer', userId: c.user })))),
+    json(customerJson(await shop(c, 'transition', c.id, 'CANCELLED', { kind: 'customer', userId: c.user })))),
 
   'POST /api/orders/{id}/paid': customer(async (c) =>
-    json(customerJson(c.cfg, await shop(c, 'claimPaid', c.id, c.user)))),
+    json(customerJson(await shop(c, 'claimPaid', c.id, c.user)))),
 
   // Kitchen screen
   'POST /api/shop/login': login,
@@ -329,12 +406,20 @@ const routes: Record<string, Handler> = {
   'POST /api/shop/orders/{id}/seen': staff(async (c) => json(orderJson(await shop(c, 'markSeen', c.id)))),
   'GET /api/shop/settings': staff(shopSettings),
   'PATCH /api/shop/settings': staff(async (c) => {
-    const b = await input<Settings>(c.req, { accepting_orders: is.bool, open_minute: is.int, close_minute: is.int })
+    const b = await input<Settings>(c.req, { accepting_orders: is.bool, open_minute: is.int, close_minute: is.int, pickup_on: is.bool, pickup_lead: is.int })
     const patch = Object.fromEntries(Object.entries(b).filter(([, v]) => v !== null)) as Partial<Settings>
     if (Object.keys(patch).length === 0) throw invalid('nothing to change')
     await shop(c, 'updateSettings', patch)
     return shopSettings(c)
   }),
+  'GET /api/shop/push': staff(async (c) => json({ public_key: (await pushKeys(c)).publicKey })),
+  'PUT /api/shop/push': staff(addDevice),
+  'DELETE /api/shop/push': staff(async (c) => {
+    await shop(c, 'removePushDevice', await endpointOf(c))
+    return noContent()
+  }),
+  'POST /api/shop/push/renew': staff(async (c) => json({ device: await shop(c, 'renewPushDevice', await endpointOf(c)) })),
+  'POST /api/shop/push/test': staff(testDevice),
   'GET /api/shop/menu': staff(async (c) =>
     json({ items: await shop(c, 'menuForShop'), is_owner: isOwner(c) })),
   'PATCH /api/shop/menu/{id}': staff(async (c) => {
@@ -344,6 +429,7 @@ const routes: Record<string, Handler> = {
   }),
 
   // Owner
+  'PATCH /api/shop/access': owner(updateAccess),
   'GET /api/shop/sales': owner(async (c) => {
     const q = new URL(c.req.url).searchParams
     const period = PERIODS.find((p) => p === (q.get('period') ?? 'day'))
@@ -410,7 +496,7 @@ export default {
       if (cfg.problems.length) {
         throw fail(503, 'not_configured', `Fix these in secrets.env and deploy again: ${cfg.problems.join(', ')}`)
       }
-      res = await handler({ req, env, cfg, exec, id, user: '', userName: '', headers })
+      res = await handler({ req, env, cfg, exec, id, user: '', userName: '', headers, epoch: '' })
     } catch (e) {
       if (e instanceof DomainError) {
         res = json({ error: { code: e.code, message: e.message } }, e.status)

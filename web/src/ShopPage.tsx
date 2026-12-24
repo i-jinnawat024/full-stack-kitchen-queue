@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { api, ApiError, baht, clock, errorText, hoursText, minuteToClock, oldOrderDate, type Order, type ShopSettings, type Status } from './api'
+import { api, ApiError, baht, clock, errorText, oldOrderDate, type Order, type ShopSettings, type Status } from './api'
 import { CatNap, LittleWok } from './art'
 import { Icon } from './icons'
 import MenuAdmin from './MenuAdmin'
 import PinLogin from './PinLogin'
+import { clearNotices, pausePush, resumePush, usePush } from './push'
+import { loginGuard } from './rules'
 import SalesPage from './SalesPage'
-import { Confirm, Lines, Switch, type Question } from './ui'
+import Settings from './ShopSettings'
+import { Confirm, Lines, type Question } from './ui'
 
 const TABS = [
   ['kitchen', 'ครัว'],
@@ -53,6 +56,9 @@ function useSlide(orders: Order[]) {
 /** Nobody in the shop has reacted to it yet. */
 const isNew = (o: Order) => o.status === 'CONFIRMED' || (o.status === 'PENDING_PAYMENT' && !o.seen_at)
 
+/** When the kitchen has to start: at once, or in time for the pickup the customer chose. */
+const startOf = (o: Order, lead: number) => (o.pickup_at ? Date.parse(o.pickup_at) - lead * 60_000 : Date.parse(o.created_at))
+
 // Browsers keep sound off until someone touches the page, and that includes
 // every reload of a screen that is still logged in.
 let audio: AudioContext | null = null
@@ -94,13 +100,18 @@ function useSoundOn() {
     }
     ctx.addEventListener('statechange', sync)
     document.addEventListener('click', unlock)
+    // Another app may have taken the sound away. Some devices give it back without a tap.
+    document.addEventListener('visibilitychange', unlock)
     return () => {
       ctx.removeEventListener('statechange', sync)
       document.removeEventListener('click', unlock)
+      document.removeEventListener('visibilitychange', unlock)
     }
   }, [])
   return on
 }
+
+const HINT_KEY = 'kitchen-push-hint'
 
 /** Keep the tablet from sleeping while the board is open (needs HTTPS). */
 function useWakeLock(active: boolean) {
@@ -144,14 +155,17 @@ export default function ShopPage() {
   const busy = useRef(new Set<string>())
   const loadSeq = useRef(0)
   const shownSeq = useRef(0)
+  const [guard] = useState(loginGuard)
   const soundOn = useSoundOn()
   const [muted, setMuted] = useMuted()
+  const push = usePush(authed === true)
+  const [hint, setHint] = useState(() => localStorage.getItem(HINT_KEY) !== 'off') // about notifications
   useWakeLock(authed === true)
 
   const loadOrders = useCallback(async () => {
     const seq = ++loadSeq.current
     try {
-      const { orders } = await api.shopOrders()
+      const { orders } = await guard.ask(api.shopOrders)
       // Only an answer older than the list on screen is dropped. Waiting for the
       // newest one would show nothing at all when answers take longer than the polling.
       if (seq < shownSeq.current) return
@@ -166,7 +180,7 @@ export default function ShopPage() {
       // Anything else (offline, server restarting) shows as the stale banner,
       // which also clears itself once a refresh works again.
     }
-  }, [beforeSlide])
+  }, [beforeSlide, guard])
   const loadShop = useCallback(async () => {
     try {
       setShop(await api.shopSettings())
@@ -219,9 +233,18 @@ export default function ShopPage() {
       loadShop()
     }, POLL_MS)
     const clock = setInterval(() => setNow(Date.now()), 5_000)
+    // Back from another app: the timers and the connection may have been asleep.
+    const back = () => {
+      if (document.visibilityState !== 'visible') return
+      setNow(Date.now())
+      loadOrders()
+      loadShop()
+    }
+    document.addEventListener('visibilitychange', back)
     return () => {
       stopped = true
       ws.close()
+      document.removeEventListener('visibilitychange', back)
       clearTimeout(retry)
       clearInterval(poll)
       clearInterval(clock)
@@ -239,6 +262,34 @@ export default function ShopPage() {
     const t = setInterval(beep, RING_EVERY_MS)
     return () => clearInterval(t)
   }, [ringing, soundOn, muted])
+
+  // Whoever is at the board sees the orders themselves.
+  const quiet = authed === true && fresh.length === 0
+  useEffect(() => {
+    if (!quiet) return
+    const clear = () => {
+      if (document.visibilityState === 'visible') clearNotices().catch(() => {})
+    }
+    clear()
+    document.addEventListener('visibilitychange', clear)
+    return () => document.removeEventListener('visibilitychange', clear)
+  }, [quiet])
+
+  // Accepted orders for a later pickup wait apart, and move over with a sound when it is time to start.
+  const lead = shop?.pickup_lead ?? 0
+  const accepted = orders.filter((o) => o.status === 'PREPARING')
+  const later = accepted.filter((o) => o.pickup_at && startOf(o, lead) > now).sort((a, b) => startOf(a, lead) - startOf(b, lead))
+  const cooking = accepted.filter((o) => !later.includes(o)).sort((a, b) => startOf(a, lead) - startOf(b, lead))
+  const wasLater = useRef<string[]>([])
+  const laterIds = later.map((o) => o.id).join()
+  const cookingIds = cooking.map((o) => o.id).join()
+  useEffect(() => {
+    const started = cookingIds.split(',').some((id) => wasLater.current.includes(id))
+    wasLater.current = laterIds.split(',').filter(Boolean)
+    if (!started || muted) return
+    beep()
+    setTimeout(beep, RING_EVERY_MS)
+  }, [laterIds, cookingIds, muted])
 
   /** Runs one action on an order, ignoring double taps, then shows what the server has. */
   async function act(o: Order, action: () => Promise<Order>) {
@@ -296,14 +347,25 @@ export default function ShopPage() {
     }
   }
 
+  /** A new PIN ends the login this page had and brings another one with the answer. */
+  const changeAccess = (...args: Parameters<typeof api.ownerChangeAccess>) =>
+    guard.change(() => api.ownerChangeAccess(...args), () => {
+      loadOrders() // tells whether this screen is still logged in, also when the answer got lost
+      push.renew() // a new PIN made the shop forget its devices
+    })
+
   async function logout() {
     try {
+      await pausePush().catch(() => {}) // logging out matters more
       await api.shopLogout()
       setShop(null)
       setTab('kitchen')
       setAuthed(false)
+      setError('') // from an earlier try
     } catch (e) {
       setError(errorText(e))
+      resumePush() // still logged in
+      push.renew()
     }
   }
 
@@ -321,7 +383,6 @@ export default function ShopPage() {
   if (!authed) return <PinLogin onDone={() => setAuthed(null)} />
 
   const unpaid = orders.filter((o) => o.status === 'PENDING_PAYMENT' && o.seen_at)
-  const cooking = orders.filter((o) => o.status === 'PREPARING')
   const ready = orders.filter((o) => o.status === 'READY')
   // Portions still to cook, per dish, so the cook can fire several at once.
   const portions = new Map<string, number>()
@@ -391,9 +452,56 @@ export default function ShopPage() {
 
       {tab === 'menu' && <MenuAdmin />}
       {tab === 'sales' && <SalesPage />}
-      {tab === 'shop' && shop && <Settings key={`${shop.open_minute}-${shop.close_minute}`} shop={shop} onChange={changeShop} muted={muted} onMute={setMuted} />}
+      {tab === 'shop' && shop && (
+        <Settings
+          key={`${shop.open_minute}-${shop.close_minute}`}
+          shop={shop}
+          onChange={changeShop}
+          changeAccess={changeAccess}
+          onAccess={setShop}
+          muted={muted}
+          onMute={setMuted}
+          onTrySound={beep}
+          push={push}
+        />
+      )}
       {tab === 'kitchen' && (
         <>
+          {push.silent && !push.busy && (
+            <div className="notice bad split" role="alert">
+              <span>
+                เครื่องนี้ไม่ได้รับแจ้งเตือนตอนเปิดแอปอื่น เปิดหน้านี้ค้างไว้ก่อน
+                {push.state === 'blocked' ? ' แล้วเปิดการแจ้งเตือนของจอครัวในการตั้งค่าของเครื่อง' : push.error && ` (${push.error})`}
+              </span>
+              {push.state === 'lost' && (
+                <button className="main" onClick={push.turnOn}>
+                  เปิดแจ้งเตือนใหม่
+                </button>
+              )}
+              {push.state === 'blocked' && (
+                <button className="text" onClick={push.turnOff}>
+                  ไม่ใช้แจ้งเตือน
+                </button>
+              )}
+            </div>
+          )}
+          {hint && (push.state === 'install' || push.state === 'off') && (
+            <div className="notice split">
+              <span>ถ้าสลับไปแอปอื่น หน้านี้จะไม่มีเสียง เปิดแจ้งเตือนไว้เพื่อไม่ให้พลาดออเดอร์</span>
+              <button className="main" onClick={() => setTab('shop')}>
+                ตั้งแจ้งเตือน
+              </button>
+              <button
+                className="text"
+                onClick={() => {
+                  localStorage.setItem(HINT_KEY, 'off')
+                  setHint(false)
+                }}
+              >
+                ไม่ต้อง
+              </button>
+            </div>
+          )}
           {fresh.length > 0 && (
             <section className="fresh" aria-live="assertive">
               <h2>
@@ -442,6 +550,7 @@ export default function ShopPage() {
                     <strong className="no">{o.order_no}</strong>
                     <span className="grow">
                       {o.customer_name && <span className="who">{o.customer_name}</span>}
+                      {o.pickup_at && <b>รับ {clock(o.pickup_at)} </b>}
                       {o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}
                       <span className={left <= 2 ? 'urgent' : 'soft'}>{o.denied_at && 'แจ้งลูกค้าแล้วว่าไม่พบเงิน '}{left > 0 ? `เหลือเวลาโอน ${left} นาที` : 'หมดเวลาโอนแล้ว'}</span>
                     </span>
@@ -495,6 +604,29 @@ export default function ShopPage() {
                   </Ticket>
                 ))}
               </div>
+              {later.length > 0 && (
+                <div className="later">
+                  <h3>ทำทีหลัง {later.length} คิว</h3>
+                  <p className="soft">จะย้ายขึ้นไปที่ต้องทำพร้อมเสียงเตือนเมื่อถึงเวลาเริ่ม</p>
+                  {later.map((o) => (
+                    <div key={o.id} className="slip" data-order={o.id}>
+                      <strong className="no">{o.order_no}</strong>
+                      <span className="grow">
+                        <b>รับ {clock(o.pickup_at!)}</b> เริ่มทำ {clock(new Date(startOf(o, lead)).toISOString())}
+                        {o.customer_name && <span className="who">{o.customer_name}</span>}
+                        <span className="soft">{o.items.map((it) => `${it.name} ${it.qty}${it.options.length > 0 ? ` (${it.options.join(', ')})` : ''}`).join(', ')}</span>
+                        {o.note && <span className="soft">{o.note}</span>}
+                      </span>
+                      <button className="text" onClick={() => askCancel(o)}>
+                        ยกเลิก
+                      </button>
+                      <button className="quiet" onClick={() => move(o, 'READY')}>
+                        เสร็จแล้ว
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
             <section className="ready">
               <h2>รอลูกค้ารับ {ready.length} คิว</h2>
@@ -504,6 +636,7 @@ export default function ShopPage() {
                   <strong className="no">{o.order_no}</strong>
                   <div>
                     {o.customer_name && <span className="who">{o.customer_name}</span>}
+                    {o.pickup_at && <b>นัดรับ {clock(o.pickup_at)}</b>}
                     {oldOrderDate(o, now) && <span className="urgent">ค้างจาก {oldOrderDate(o, now)}</span>}
                     <span className="soft">{o.items.map((it) => `${it.name} ${it.qty}`).join(', ')}</span>
                     <span>{o.payment_method === 'cash' ? `เก็บเงิน ${baht(o.total_satang)}` : 'จ่ายแล้ว'}</span>
@@ -580,16 +713,28 @@ function Expired({ changed, onPaid }: { changed: string; onPaid: (o: Order) => v
 function Ticket({ order: o, now, onCancel, children }: { order: Order; now: number; onCancel: (o: Order) => void; children: React.ReactNode }) {
   const waited = Math.max(0, Math.floor((now - Date.parse(o.created_at)) / 60_000))
   const pay = o.payment_method === 'cash' ? 'เก็บเงินตอนรับ' : o.paid_at ? 'จ่ายแล้ว' : 'ยังไม่จ่าย'
+  // With a pickup time that is what counts, not how long ago it was ordered.
+  const left = o.pickup_at ? Math.ceil((Date.parse(o.pickup_at) - now) / 60_000) : null
+  const late = left === null ? waited >= LONG_WAIT_MIN : left <= 0
+  const filled = left === null ? waited / LONG_WAIT_MIN : 1 - left / LONG_WAIT_MIN
+  const span = (min: number) => (min < 120 ? `${min} นาที` : `${Math.floor(min / 60)} ชม.`)
   return (
     <article className={`ticket ${isNew(o) ? 'new' : ''}`} data-order={o.id}>
       {/* Fills up while the customer waits, and turns red when it has been too long. */}
-      <span className={`wait ${waited >= LONG_WAIT_MIN ? 'over' : ''}`} aria-hidden="true">
-        <i style={{ transform: `scaleX(${Math.min(waited / LONG_WAIT_MIN, 1)})` }} />
+      <span className={`wait ${late ? 'over' : ''}`} aria-hidden="true">
+        <i style={{ transform: `scaleX(${Math.max(0, Math.min(filled, 1))})` }} />
       </span>
       <header>
         <strong className="no">{o.order_no}</strong>
-        <span className={waited >= LONG_WAIT_MIN ? 'urgent' : ''}>{oldOrderDate(o, now) ? `ค้างจาก ${oldOrderDate(o, now)}` : waited < 1 ? 'เพิ่งสั่ง' : waited < 120 ? `รอ ${waited} นาที` : `รอ ${Math.floor(waited / 60)} ชม.`}</span>
+        <span className={late ? 'urgent' : ''}>
+          {oldOrderDate(o, now)
+            ? `ค้างจาก ${oldOrderDate(o, now)}`
+            : left !== null
+              ? left > 0 ? `อีก ${span(left)}` : left === 0 ? 'ถึงเวลารับแล้ว' : `เลยเวลา ${span(-left)}`
+              : waited < 1 ? 'เพิ่งสั่ง' : `รอ ${span(waited)}`}
+        </span>
       </header>
+      {o.pickup_at && <p className="at">รับ {clock(o.pickup_at)} น.</p>}
       {o.customer_name && <p className="who">{o.customer_name}</p>}
       <Lines items={o.items} />
       {o.note && <p className="note">{o.note}</p>}
@@ -603,103 +748,5 @@ function Ticket({ order: o, now, onCancel, children }: { order: Order; now: numb
       </footer>
       {children}
     </article>
-  )
-}
-
-const toMinute = (hhmm: string) => {
-  const [h, m] = hhmm.split(':').map(Number)
-  return h * 60 + m
-}
-
-const BACKUP_DAYS = 7 // older than this, the settings page asks for a new one
-
-function Settings({
-  shop,
-  onChange,
-  muted,
-  onMute,
-}: {
-  shop: ShopSettings
-  onChange: (patch: Parameters<typeof api.shopUpdateSettings>[0]) => Promise<void>
-  muted: boolean
-  onMute: (muted: boolean) => void
-}) {
-  const [from, setFrom] = useState(minuteToClock(shop.open_minute))
-  const [to, setTo] = useState(minuteToClock(shop.close_minute))
-  const [now] = useState(() => Date.now())
-  const backupDays = shop.backup_at ? Math.max(0, Math.floor((now - Date.parse(shop.backup_at)) / 86_400_000)) : null
-  const changed = from !== minuteToClock(shop.open_minute) || to !== minuteToClock(shop.close_minute)
-  return (
-    <div className="settings">
-      <section>
-        <div className="row">
-          <div>
-            <h2>รับออเดอร์</h2>
-            <p className="soft">ปิดไว้ก่อนเมื่อครัวทำไม่ทัน ออเดอร์ที่รับไว้แล้วยังอยู่ครบ</p>
-          </div>
-          <Switch on={shop.accepting_orders} label="รับออเดอร์" onChange={() => onChange({ accepting_orders: !shop.accepting_orders })} />
-        </div>
-      </section>
-      <section>
-        <h2>เวลาเปิดร้าน</h2>
-        <p className="soft">
-          ตอนนี้ {hoursText(shop)} นอกเวลานี้ลูกค้าดูเมนูได้แต่สั่งไม่ได้ ใส่เวลาเปิดกับปิดเท่ากันถ้ารับตลอดเวลา
-        </p>
-        <form
-          className="hours"
-          onSubmit={(e) => {
-            e.preventDefault()
-            onChange({ open_minute: toMinute(from), close_minute: toMinute(to) })
-          }}
-        >
-          <label>
-            เปิด
-            <input type="time" required value={from} onChange={(e) => setFrom(e.target.value)} />
-          </label>
-          <label>
-            ปิด
-            <input type="time" required value={to} onChange={(e) => setTo(e.target.value)} />
-          </label>
-          <button className="main" disabled={!changed}>
-            บันทึกเวลา
-          </button>
-        </form>
-      </section>
-      <section>
-        <div className="row">
-          <div>
-            <h2>เสียงเตือน</h2>
-            <p className="soft">ดังซ้ำจนกว่าจะกดรับออเดอร์ เปิดปิดเฉพาะเครื่องนี้</p>
-          </div>
-          <Switch on={!muted} label="เสียงเตือน" onChange={() => onMute(!muted)} />
-        </div>
-        {!muted && (
-          <button className="quiet try-sound" onClick={beep}>
-            ลองเสียง
-          </button>
-        )}
-      </section>
-      {shop.is_owner && (
-        <section>
-          <div className="row">
-            <div>
-              <h2>สำรองข้อมูล</h2>
-              <p className="soft">เมนู รูป ออเดอร์ และยอดขายทั้งหมดในไฟล์เดียว ในไฟล์มีชื่อลูกค้า อย่าส่งต่อให้คนอื่น</p>
-            </div>
-            {/* A plain link: the browser saves it straight to disk, however large it is. */}
-            <a className="quiet" href="/api/shop/backup" download>
-              ดาวน์โหลด
-            </a>
-          </div>
-          <p className={`backup-age ${backupDays === null || backupDays >= BACKUP_DAYS ? 'urgent' : 'soft'}`}>
-            {backupDays === null
-              ? 'ยังไม่เคยสำรอง ถ้าข้อมูลหายจะกู้คืนไม่ได้'
-              : backupDays === 0
-                ? 'สำรองล่าสุดภายใน 24 ชั่วโมงนี้'
-                : `สำรองล่าสุดเมื่อ ${backupDays} วันก่อน${backupDays >= BACKUP_DAYS ? ' ควรสำรองใหม่' : ''}`}
-          </p>
-        </section>
-      )}
-    </div>
   )
 }

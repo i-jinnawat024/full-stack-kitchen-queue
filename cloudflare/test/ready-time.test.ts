@@ -279,9 +279,12 @@ describe('what the shop keeps', () => {
     inShop((s, _, state) => {
       const sql = state.storage.sql
       const o = place(s, 'UA', dish(s))
-      sql.exec('DROP INDEX orders_ready')
-      for (const c of ['queue_ahead', 'ready_from', 'ready_by', 'ready_at']) sql.exec(`ALTER TABLE orders DROP COLUMN ${c}`)
-      sql.exec('DELETE FROM schema_version WHERE version = 6')
+      sql.exec('DROP INDEX orders_ready; DROP INDEX orders_ring; DROP TABLE start_rings; DROP TABLE push_devices')
+      for (const c of ['queue_ahead', 'ready_from', 'ready_by', 'ready_at', 'pickup_at', 'ring_at', 'rings']) sql.exec(`ALTER TABLE orders DROP COLUMN ${c}`)
+      for (const { name } of sql.exec<{ name: string }>(`PRAGMA table_info(shop_settings)`).toArray()) {
+        if (/^(pickup|promptpay|shop_pin|owner_pin|session|push)/.test(name)) sql.exec(`ALTER TABLE shop_settings DROP COLUMN ${name}`)
+      }
+      sql.exec('DELETE FROM schema_version WHERE version >= 6')
       s.migrate()
       expect(s.getOrder(o.id)).toEqual(o)
       s.transition(o.id, 'PREPARING', SHOP)
